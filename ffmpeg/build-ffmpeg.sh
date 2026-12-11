@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Requirements: FFmpeg latest master; SVT-AV1 and VMAF stable source releases.
 # Unknowns: new FFmpeg APIs and rolling compiler/library compatibility.
-# Follow-up: native CPU/LTO experiments and standalone AVM after F1 acceptance.
+# Follow-up: same-runner CPU/LTO comparisons and standalone AVM.
 # Optimization: Release builds, runtime SIMD dispatch, shared libraries.
 # Risks/verification: build from public sources; retain actual source revisions.
 set -euo pipefail
 
-prefix=/opt/ffmpeg
+prefix="${FFMPEG_PREFIX:-/opt/ffmpeg}"
 jobs="$(nproc)"
 src="$(mktemp -d)"
 trap 'rm -rf "$src"' EXIT

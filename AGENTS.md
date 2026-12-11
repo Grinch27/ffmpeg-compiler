@@ -528,9 +528,9 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workf
 
 仅维护四个工作流：`build-ffmpeg.yml`（原生/容器源码编译、CI、定时）、`compress-av1.yml`（OneDrive）和 `compress-av1_ghrelease.yml`（私有 Release 默认全片/可选前 N 帧单组 AV1 编码与详细日志回传）。以及 `(ffmpeg-image)test.yml`（独立 Runner 专用编码镜像和合成视频实验）。现有源码编译和媒体路线保持独立，禁止再次创建只作调用、预检或定时包装的工作流。Release 工作流使用 `READONLY` 下载、`WRITEONLY` 向原 Release 追加唯一命名的成品或报告，不覆盖原附件，不使用公开 Artifact。参考实际 YAML 判断入口、矩阵、构建依赖、上传和发布条件；Part I 的双路线规范不自动授权其他工作流迁移或删减。
 
-## Runner 专用编码镜像实验
+## Runner 专用编码环境实验
 
-使用动态 Ubuntu Runner、`ubuntu:devel`、Docker Buildx `--load` 及同一 Job 的原生 Docker Run。仅 main 的相关文件 Push 或手动触发；`contents: read`，不挂载 Docker Socket、GPU 或宿主特权设备，不使用 Secrets、不发布镜像、不上传私有数据。FFmpeg 拉取最新 master；编码库优先兼容正式版本，保留运行时 SIMD 分派。F1 使用合成 8/10-bit SDR 样本验证 SVT-AV1、libaom、x265 编码、ffprobe、完整解码和 VMAF；不预设 AVX-512 可用。AVM/AV2 和性能参数优化在 F1 实测通过后独立研究。不得修改原三个工作流以接入实验镜像。
+采用 Native-first、Container-optional：动态 Ubuntu Runner 直接编译和运行是默认路线；手动 `route=container` 保留 F1 的 `ubuntu:devel`、Docker Buildx `--load` 及原生 Docker Run 作为可选对照。同一构建脚本通过 `FFMPEG_PREFIX` 选择安装目录，Docker 封装不作为编码研究的前置条件。仅 main 的相关文件 Push 或手动触发；`contents: read`，不挂载 Docker Socket、GPU 或宿主特权设备，不使用 Secrets、不发布镜像、不上传私有数据。FFmpeg 拉取最新 master；编码库优先兼容正式版本，保留运行时 SIMD 分派。F1 使用合成 8/10-bit SDR 样本验证 SVT-AV1、libaom、x265 编码、ffprobe、完整解码和 VMAF；不预设 AVX-512 可用。F1 Container Run 48859072146 已通过；F2 优先建立 Native 基线，再在同一 Runner 和相同源码版本下比较编译及 CPU 优化，随后研究 AVM/AV2 和编码参数。不得修改原三个工作流以接入实验镜像。
 
 ## 媒体处理正确性
 

@@ -1,12 +1,20 @@
-# Requirements: local FFmpeg image and synthetic codec experiments only.
+# Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: measure native/LTO variants and add standalone AVM after F1 passes.
-# Optimization: one native amd64 runner and daemon; SIMD runtime dispatch.
+# Follow-up: same-runner compiler/CPU optimization comparisons, then standalone AVM.
+# Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
 
 'on':
   workflow_dispatch:
+    inputs:
+      route:
+        description: Build and test route
+        type: choice
+        options:
+          - native
+          - container
+        default: native
   push:
     branches:
       - main
@@ -14,7 +22,7 @@ name: "(ffmpeg-image)test"
       - '.github/workflows/(ffmpeg-image)test.yml'
       - 'ffmpeg/**'
 
-run-name: FFmpeg Image - ${{ github.event_name }} - ${{ github.ref_name }}
+run-name: FFmpeg - ${{ inputs.route || 'native' }} - ${{ github.event_name }} - ${{ github.ref_name }}
 
 permissions:
   contents: read
@@ -24,6 +32,7 @@ defaults:
     shell: bash
 
 env:
+  ROUTE: ${{ inputs.route || 'native' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -43,7 +52,7 @@ jobs:
         uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
 
   build-test:
-    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - FFmpeg image build and codec test
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - FFmpeg ${{ inputs.route || 'native' }} build and codec test
     needs: runner-image
     if: github.repository == 'Grinch27/ffmpeg-compiler' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
@@ -63,14 +72,42 @@ jobs:
           df -h
           if [[ -d /dev/dri ]]; then
             ls -l /dev/dri
+          else
+            echo "DRI devices: not exposed"
           fi
           if command -v nvidia-smi >/dev/null; then
             nvidia-smi -L || true
+          else
+            echo "nvidia-smi: unavailable"
           fi
-          docker version
-          docker buildx version
+          if [[ "$ROUTE" == container ]]; then
+            docker version
+            docker buildx version
+          fi
+
+      - name: Install native build dependencies
+        if: env.ROUTE == 'native'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates git cmake ninja-build meson pkg-config \
+            nasm yasm xxd python3 libaom-dev libdav1d-dev libx264-dev libx265-dev
+
+      - name: Build FFmpeg on Runner
+        if: env.ROUTE == 'native'
+        id: ffmpeg_native_build
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-install"
+          bash ffmpeg/build-ffmpeg.sh
+          printf '%s\n' "$FFMPEG_PREFIX/bin" >> "$GITHUB_PATH"
+          printf 'FFMPEG_PREFIX=%s\n' "$FFMPEG_PREFIX" >> "$GITHUB_ENV"
+          printf 'LD_LIBRARY_PATH=%s/lib:%s\n' "$FFMPEG_PREFIX" "${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Build FFmpeg image
+        if: env.ROUTE == 'container'
         id: ffmpeg_image_build
         timeout-minutes: 65
         run: |
@@ -85,22 +122,37 @@ jobs:
       - name: FFmpeg runtime
         run: |
           set -euo pipefail
-          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -version
-          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -encoders
-          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -filters
-          docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
+          if [[ "$ROUTE" == native ]]; then
+            ffmpeg -version
+            ffmpeg -hide_banner -encoders
+            ffmpeg -hide_banner -filters
+            cat "$FFMPEG_PREFIX/build-info.txt"
+          else
+            docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -version
+            docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -encoders
+            docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -filters
+            docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
+          fi
 
       - name: Generate synthetic references
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
+          cd "$RUNNER_TEMP/ffmpeg-test"
+          run_ffmpeg() {
+            if [[ "$ROUTE" == native ]]; then
+              "$@"
+            else
+              docker run --rm --network none --user "$(id -u):$(id -g)" \
+                --mount "type=bind,source=$PWD,target=/work" \
+                --workdir /work "$FFMPEG_IMAGE" "$@"
+            fi
+          }
           for pixel_format in yuv420p yuv420p10le; do
-            docker run --rm --network none --user "$(id -u):$(id -g)" \
-              --mount "type=bind,source=$RUNNER_TEMP/ffmpeg-test,target=/work" \
-              "$FFMPEG_IMAGE" ffmpeg -hide_banner -nostdin -xerror \
+            run_ffmpeg ffmpeg -hide_banner -nostdin -xerror \
               -f lavfi -i testsrc2=size=1280x720:rate=30 \
               -frames:v 60 -an -c:v ffv1 -pix_fmt "$pixel_format" \
-              "/work/reference-$pixel_format.mkv"
+              "reference-$pixel_format.mkv"
           done
 
       - name: Test SVT-AV1
@@ -111,9 +163,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/ffmpeg-test"
           run_ffmpeg() {
-            docker run --rm --network none --user "$(id -u):$(id -g)" \
-              --mount "type=bind,source=$PWD,target=/work" \
-              --workdir /work "$FFMPEG_IMAGE" "$@"
+            if [[ "$ROUTE" == native ]]; then
+              "$@"
+            else
+              docker run --rm --network none --user "$(id -u):$(id -g)" \
+                --mount "type=bind,source=$PWD,target=/work" \
+                --workdir /work "$FFMPEG_IMAGE" "$@"
+            fi
           }
           case "$ENCODER" in
             libsvtav1) options=(-preset 6 -crf 30) ;;
