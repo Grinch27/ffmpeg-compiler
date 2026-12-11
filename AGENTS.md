@@ -4,7 +4,7 @@
 Repository: Grinch27/ffmpeg-compiler
 Part I: canonical v1.2.0 from Grinch27/github-actions/docs/agents/part-i.md.
 Part II: repository-specific rules; not part of canonical synchronization.
-Only this document is added in the current task; no workflows or application sources are changed.
+Part II includes the independent, nonpublishing FFmpeg image test workflow.
 -->
 
 # Part I — GitHub Actions 通用规范（统一维护）
@@ -526,7 +526,11 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workf
 
 本仓库使用 GitHub Actions 编译 FFmpeg，并提供独立的 OneDrive 视频转 AV1 MP4 流程。修改前应阅读 `README.md`、`docs/onedrive-setup.md`、`.github/workflows/`、`scripts/compress_av1.py`、`scripts/onedrive_batch.py` 和实际调用代码，区分**FFmpeg 源码编译**与**现成容器执行转码**，不得混用两条路线的验收结论。
 
-仅维护三个工作流：`build-ffmpeg.yml`（原生/容器源码编译、CI、定时）、`compress-av1.yml`（OneDrive）和 `compress-av1_ghrelease.yml`（私有 Release 默认全片/可选前 N 帧单组 AV1 编码与详细日志回传）。共用输入和相同步骤，禁止再次创建只作调用、预检或定时包装的工作流。Release 工作流使用 `READONLY` 下载、`WRITEONLY` 向原 Release 追加唯一命名的成品或报告，不覆盖原附件，不使用公开 Artifact。参考实际 YAML 判断入口、矩阵、构建依赖、上传和发布条件；Part I 的双路线规范不自动授权其他工作流迁移或删减。
+仅维护四个工作流：`build-ffmpeg.yml`（原生/容器源码编译、CI、定时）、`compress-av1.yml`（OneDrive）和 `compress-av1_ghrelease.yml`（私有 Release 默认全片/可选前 N 帧单组 AV1 编码与详细日志回传）。以及 `(ffmpeg-image)test.yml`（独立 Runner 专用编码镜像和合成视频实验）。现有源码编译和媒体路线保持独立，禁止再次创建只作调用、预检或定时包装的工作流。Release 工作流使用 `READONLY` 下载、`WRITEONLY` 向原 Release 追加唯一命名的成品或报告，不覆盖原附件，不使用公开 Artifact。参考实际 YAML 判断入口、矩阵、构建依赖、上传和发布条件；Part I 的双路线规范不自动授权其他工作流迁移或删减。
+
+## Runner 专用编码镜像实验
+
+使用动态 Ubuntu Runner、`ubuntu:devel`、Docker Buildx `--load` 及同一 Job 的原生 Docker Run。仅 main 的相关文件 Push 或手动触发；`contents: read`，不挂载 Docker Socket、GPU 或宿主特权设备，不使用 Secrets、不发布镜像、不上传私有数据。FFmpeg 拉取最新 master；编码库优先兼容正式版本，保留运行时 SIMD 分派。F1 使用合成 8/10-bit SDR 样本验证 SVT-AV1、libaom、x265 编码、ffprobe、完整解码和 VMAF；不预设 AVX-512 可用。AVM/AV2 和性能参数优化在 F1 实测通过后独立研究。不得修改原三个工作流以接入实验镜像。
 
 ## 媒体处理正确性
 
@@ -534,6 +538,6 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workf
 
 ## 远端存储与权限
 
-OneDrive 根目录 `ffmpeg` 为任务输入来源，处理结果可能写入 `ffmpeg-output`；运行上传、覆盖、删除、Release 发布及 Secret 变更都是独立授权事项。严禁输出 OAuth 令牌、授权文件和用户媒体的敏感信息。本次仅创建 `AGENTS.md`，不访问 OneDrive、不触发构建/转码、不改变工作流或发布。
+OneDrive 根目录 `ffmpeg` 为任务输入来源，处理结果可能写入 `ffmpeg-output`；运行上传、覆盖、删除、Release 发布及 Secret 变更都是独立授权事项。严禁输出 OAuth 令牌、授权文件和用户媒体的敏感信息。独立镜像实验不得访问 OneDrive、处理私有媒体或发布镜像。
 
 <!-- END: PROJECT-SPECIFIC RULES -->

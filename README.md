@@ -35,6 +35,7 @@
 - `build-ffmpeg.yml`：源码编译、CI 和定时构建。
 - `compress-av1.yml`：OneDrive 转码，保持原有全片行为。
 - `compress-av1_ghrelease.yml`：私有 Release 全时长（默认）或前 N 帧 AV1 编码、日志及成品回传。
+- `(ffmpeg-image)test.yml`：独立 Runner 专用 FFmpeg 镜像构建与合成样本编码实验。
 
 ## 用户视频 → AV1 MP4
 
@@ -107,3 +108,9 @@ python3 scripts/compress_av1.py /path/to/input.mp4 --output-dir /path/to/new-out
 媒体脚本、视频处理工作流及文档修改不触发源码编译。`repo_url`、`ffmpeg_branch`、`test_seconds`（默认 8 秒）、`runner_image`、`custom_env` 和 `create_release` 输入继续保留。URL 仍接受 gitweb/shortlog 形式，`masterd` 分支名纠正为 `master`。除引导 Job 外沿用动态 Runner，容器发行版保持 `ubuntu:devel`。
 
 `create_release` 默认 false。发布时只允许选择单条路线，避免两条路线写入同名 Release 附件。构建保留安装压缩包、SHA-256、AV1 合成样本指标、构建日志及失败摘要；Artifact 保留期沿用 14 天。编译产生的合成样本测试，与真实私有视频的质量验收分开判断。
+
+## Runner 专用 FFmpeg 编码镜像
+
+[ (ffmpeg-image)test.yml ](.github/workflows/%28ffmpeg-image%29test.yml) 在动态解析的 Ubuntu x64 Runner 上通过 Docker Buildx 构建 `local/ffmpeg:master`，同一 Job 原生 Docker Run。相关文件 main Push 或手动触发，基础镜像 `ubuntu:devel`；FFmpeg 每次拉取最新 master。SVT-AV1 v4.3.1 和 VMAF v3.2.0 从上游源码构建，AOM、x265、x264、dav1d 使用 Ubuntu 开发包（运行阶段复用这些包，避免滚动 SONAME 名称）。保留运行时 SIMD 分派，不强制 `-march=native` 或 AVX-512。
+
+F1 合成参考为 1280×720、30 fps、60 帧 FFV1，分别为 8-bit 和 10-bit（由合成测试源转换，不代表真实 10-bit 摄影素材）。SVT-AV1 CRF 30/preset 6、libaom CRF 30/cpu-used 6、x265 CRF 24/medium 各执行两组，记录耗时、实际输出字节数、帧数、位深、编解码和 VMAF。不同编码器 CRF 不等价；本阶段仅验证功能，不评定最佳压缩参数。镜像和样本仅存在本次 Runner，不发布、不上传 Artifact、不访问私有媒体或 OneDrive。AV2/AVM、native/LTO 和完整参数研究待 F1 实际验收后开展。

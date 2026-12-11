@@ -1,0 +1,158 @@
+# Requirements: local FFmpeg image and synthetic codec experiments only.
+# Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
+# Follow-up: measure native/LTO variants and add standalone AVM after F1 passes.
+# Optimization: one native amd64 runner and daemon; SIMD runtime dispatch.
+# Risks/verification: no secrets, registry push, private media or GPU assumption.
+name: "(ffmpeg-image)test"
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/(ffmpeg-image)test.yml'
+      - 'ffmpeg/**'
+
+run-name: FFmpeg Image - ${{ github.event_name }} - ${{ github.ref_name }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_IMAGE: ubuntu:devel
+  FFMPEG_IMAGE: local/ffmpeg:master
+  TZ: Etc/UTC
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  GIT_TERMINAL_PROMPT: "0"
+
+jobs:
+  runner-image:
+    name: ubuntu-latest - runner-image
+    runs-on: ubuntu-latest
+    outputs:
+      RUNNER_IMAGE: ${{ steps.resolve-runner-image.outputs.RUNNER_IMAGE }}
+    steps:
+      - name: Resolve runner-image
+        id: resolve-runner-image
+        uses: Grinch27/github-actions/.github/actions/resolve-runner-image@main
+
+  build-test:
+    name: ${{ needs.runner-image.outputs.RUNNER_IMAGE }} - FFmpeg image build and codec test
+    needs: runner-image
+    if: github.repository == 'Grinch27/ffmpeg-compiler' && github.ref == 'refs/heads/main'
+    runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@main
+        with:
+          persist-credentials: false
+
+      - name: Runner hardware
+        run: |
+          set -euo pipefail
+          lscpu
+          nproc
+          free -h
+          df -h
+          if [[ -d /dev/dri ]]; then
+            ls -l /dev/dri
+          fi
+          if command -v nvidia-smi >/dev/null; then
+            nvidia-smi -L || true
+          fi
+          docker version
+          docker buildx version
+
+      - name: Build FFmpeg image
+        id: ffmpeg_image_build
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          docker buildx build --builder default --platform linux/amd64 \
+            --pull --load --progress plain \
+            --file ffmpeg/master.Dockerfile \
+            --build-arg "base_image=$BASE_IMAGE" \
+            --tag "$FFMPEG_IMAGE" ffmpeg
+          docker image inspect --format 'ID={{.Id}} OS={{.Os}} ARCH={{.Architecture}} SIZE={{.Size}}' "$FFMPEG_IMAGE"
+
+      - name: FFmpeg runtime
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -version
+          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -encoders
+          docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -filters
+          docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
+
+      - name: Generate synthetic references
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ffmpeg-test"
+          for pixel_format in yuv420p yuv420p10le; do
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              --mount "type=bind,source=$RUNNER_TEMP/ffmpeg-test,target=/work" \
+              "$FFMPEG_IMAGE" ffmpeg -hide_banner -nostdin -xerror \
+              -f lavfi -i testsrc2=size=1280x720:rate=30 \
+              -frames:v 60 -an -c:v ffv1 -pix_fmt "$pixel_format" \
+              "/work/reference-$pixel_format.mkv"
+          done
+
+      - name: Test SVT-AV1
+        env:
+          ENCODER: libsvtav1
+          EXPECTED_CODEC: av1
+        run: &encode_test |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ffmpeg-test"
+          run_ffmpeg() {
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              --mount "type=bind,source=$PWD,target=/work" \
+              --workdir /work "$FFMPEG_IMAGE" "$@"
+          }
+          case "$ENCODER" in
+            libsvtav1) options=(-preset 6 -crf 30) ;;
+            libaom-av1) options=(-cpu-used 6 -crf 30 -b:v 0 -row-mt 1) ;;
+            libx265) options=(-preset medium -crf 24) ;;
+          esac
+          for pixel_format in yuv420p yuv420p10le; do
+            input="reference-$pixel_format.mkv"
+            output="$ENCODER-$pixel_format.mkv"
+            echo "encoder=$ENCODER pixel_format=$pixel_format"
+            time run_ffmpeg ffmpeg -hide_banner -nostdin -xerror -benchmark \
+              -i "$input" -map 0:v:0 -an -c:v "$ENCODER" "${options[@]}" \
+              -pix_fmt "$pixel_format" "$output"
+            test -s "$output"
+            probe="$(run_ffmpeg ffprobe -v error -select_streams v:0 \
+              -count_frames -show_entries stream=codec_name,width,height,pix_fmt,nb_read_frames \
+              -of default=noprint_wrappers=1 "$output")"
+            printf '%s\n' "$probe"
+            for expected in "codec_name=$EXPECTED_CODEC" width=1280 height=720 \
+              "pix_fmt=$pixel_format" nb_read_frames=60; do
+              grep -Fxq "$expected" <<< "$probe"
+            done
+            run_ffmpeg ffmpeg -hide_banner -nostdin -v error -xerror \
+              -i "$output" -map 0:v:0 -f null -
+            run_ffmpeg ffmpeg -hide_banner -nostdin -xerror \
+              -i "$output" -i "$input" \
+              -lavfi '[0:v][1:v]libvmaf=n_threads=4' -an -f null -
+            echo "output_bytes=$(stat -c %s "$output")"
+            echo "status=success encoder=$ENCODER pixel_format=$pixel_format"
+          done
+
+      - name: Test libaom AV1
+        env:
+          ENCODER: libaom-av1
+          EXPECTED_CODEC: av1
+        run: *encode_test
+
+      - name: Test x265 HEVC
+        env:
+          ENCODER: libx265
+          EXPECTED_CODEC: hevc
+        run: *encode_test
