@@ -309,7 +309,7 @@ jobs:
 
           export LD_LIBRARY_PATH="${path_install}/lib:${LD_LIBRARY_PATH:-}"
           "${path_install}/bin/ffmpeg" -hide_banner -version | tee "${path_logs}/ffmpeg-version.txt"
-          "${path_install}/bin/ffmpeg" -hide_banner -encoders | grep -E "av1|264|265" | tee "${path_logs}/encoders.txt"
+          "${path_install}/bin/ffmpeg" -hide_banner -encoders | tee "${path_logs}/encoders.txt" | grep -E "av1|264|265"
       - &run_av1_compression_test
         name: Run AV1 compression test
         id: av1-test
@@ -335,13 +335,13 @@ jobs:
           ENCODER=""
           declare -a ENC_OPTS=()
 
-          if "${FFMPEG_BIN}" -hide_banner -encoders | grep -q "libsvtav1"; then
+          if grep -q "libsvtav1" "${path_logs}/encoders.txt"; then
             ENCODER="libsvtav1"
             ENC_OPTS=(-preset 8 -crf 35)
-          elif "${FFMPEG_BIN}" -hide_banner -encoders | grep -q "libaom-av1"; then
+          elif grep -q "libaom-av1" "${path_logs}/encoders.txt"; then
             ENCODER="libaom-av1"
             ENC_OPTS=(-cpu-used 6 -crf 34 -b:v 0 -row-mt 1)
-          elif "${FFMPEG_BIN}" -hide_banner -encoders | grep -q "librav1e"; then
+          elif grep -q "librav1e" "${path_logs}/encoders.txt"; then
             ENCODER="librav1e"
             ENC_OPTS=(-speed 8 -qp 100)
           else
