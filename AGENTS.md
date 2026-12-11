@@ -530,7 +530,7 @@ https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workf
 
 ## Runner 专用编码环境实验
 
-采用 Native-first、Container-optional：动态 Ubuntu Runner 直接编译和运行是默认路线；手动 `route=container` 保留 F1 的 `ubuntu:devel`、Docker Buildx `--load` 及原生 Docker Run 作为可选对照。同一构建脚本通过 `FFMPEG_PREFIX` 选择安装目录，Docker 封装不作为编码研究的前置条件。仅 main 的相关文件 Push 或手动触发；`contents: read`，不挂载 Docker Socket、GPU 或宿主特权设备，不使用 Secrets、不发布镜像、不上传私有数据。FFmpeg 拉取最新 master；编码库优先兼容正式版本，保留运行时 SIMD 分派。F1 使用合成 8/10-bit SDR 样本验证 SVT-AV1、libaom、x265 编码、ffprobe、完整解码和 VMAF；不预设 AVX-512 可用。F1 Container Run 48859072146 已通过；F2 优先建立 Native 基线，再在同一 Runner 和相同源码版本下比较编译及 CPU 优化，随后研究 AVM/AV2 和编码参数。不得修改原三个工作流以接入实验镜像。
+采用 Native-first、Container-optional：动态 Ubuntu Runner 直接编译和运行是默认路线；手动 `route=container` 保留 F1 的 `ubuntu:devel`、Docker Buildx `--load` 及原生 Docker Run 作为可选对照。同一构建脚本通过 `FFMPEG_PREFIX` 选择安装目录，Docker 封装不作为编码研究的前置条件。仅 main 的相关文件 Push 或手动触发；`contents: read`，不挂载 Docker Socket、GPU 或宿主特权设备，不使用 Secrets、不发布镜像、不上传私有数据。FFmpeg 拉取最新 master；编码库优先兼容正式版本，保留运行时 SIMD 分派。F1 使用合成 8/10-bit SDR 样本验证 SVT-AV1、libaom、x265 编码、ffprobe、完整解码和 VMAF；不预设 AVX-512 可用。F1 Container Run 48859072146 已通过；F2-A Native Run 48861258262 已通过。F2-B 默认在同一 Runner 和同一组上游源码下比较 GCC baseline/native，优化范围为 SVT-AV1 的 NATIVE=ON 和 FFmpeg C 编译的 -march=native；VMAF、APT 预编译库保持相同策略。基线模式及 Container 仍采用六组短样本。比较模式使用同一批 240 帧参考、每配置三次交替编码、统一 baseline VMAF，按实际结果分析，不强制改变默认 SIMD 上限。随后研究 AVM/AV2 和编码参数。不得修改原三个工作流以接入实验镜像。
 
 ## 媒体处理正确性
 

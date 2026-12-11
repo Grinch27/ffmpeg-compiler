@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: same-runner compiler/CPU optimization comparisons, then standalone AVM.
+# Follow-up: AVX2/AVX-512 ceiling, LTO, compiler comparisons, then standalone AVM.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -15,6 +15,13 @@ name: "(ffmpeg-image)test"
           - native
           - container
         default: native
+      optimization:
+        description: Native build optimization experiment
+        type: choice
+        options:
+          - compare
+          - baseline
+        default: compare
   push:
     branches:
       - main
@@ -33,6 +40,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'compare' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -56,7 +64,7 @@ jobs:
     needs: runner-image
     if: github.repository == 'Grinch27/ffmpeg-compiler' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout source
         uses: actions/checkout@main
@@ -101,10 +109,23 @@ jobs:
         run: |
           set -euo pipefail
           export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-install"
+          export FFMPEG_SOURCE_ROOT="$RUNNER_TEMP/ffmpeg-sources"
           bash ffmpeg/build-ffmpeg.sh
           printf '%s\n' "$FFMPEG_PREFIX/bin" >> "$GITHUB_PATH"
           printf 'FFMPEG_PREFIX=%s\n' "$FFMPEG_PREFIX" >> "$GITHUB_ENV"
           printf 'LD_LIBRARY_PATH=%s/lib:%s\n' "$FFMPEG_PREFIX" "${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Build GCC march=native variant
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'compare'
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-native"
+          export FFMPEG_SOURCE_ROOT="$RUNNER_TEMP/ffmpeg-sources"
+          export FFMPEG_PROFILE=native
+          bash ffmpeg/build-ffmpeg.sh
+          LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" "$FFMPEG_PREFIX/bin/ffmpeg" -version
+          cat "$FFMPEG_PREFIX/build-info.txt"
 
       - name: Build FFmpeg image
         if: env.ROUTE == 'container'
@@ -139,6 +160,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
           cd "$RUNNER_TEMP/ffmpeg-test"
+          frames=60
+          if [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
+            frames=240
+          fi
+          printf 'TEST_FRAMES=%s\n' "$frames" >> "$GITHUB_ENV"
           run_ffmpeg() {
             if [[ "$ROUTE" == native ]]; then
               "$@"
@@ -151,7 +177,7 @@ jobs:
           for pixel_format in yuv420p yuv420p10le; do
             run_ffmpeg ffmpeg -hide_banner -nostdin -xerror \
               -f lavfi -i testsrc2=size=1280x720:rate=30 \
-              -frames:v 60 -an -c:v ffv1 -pix_fmt "$pixel_format" \
+              -frames:v "$frames" -an -c:v ffv1 -pix_fmt "$pixel_format" \
               "reference-$pixel_format.mkv"
           done
 
@@ -164,7 +190,13 @@ jobs:
           cd "$RUNNER_TEMP/ffmpeg-test"
           run_ffmpeg() {
             if [[ "$ROUTE" == native ]]; then
-              "$@"
+              local prefix="$FFMPEG_PREFIX"
+              if [[ "$profile" == native ]]; then
+                prefix="$RUNNER_TEMP/ffmpeg-native"
+              fi
+              local program="$1"
+              shift
+              LD_LIBRARY_PATH="$prefix/lib" "$prefix/bin/$program" "$@"
             else
               docker run --rm --network none --user "$(id -u):$(id -g)" \
                 --mount "type=bind,source=$PWD,target=/work" \
@@ -176,29 +208,45 @@ jobs:
             libaom-av1) options=(-cpu-used 6 -crf 30 -b:v 0 -row-mt 1) ;;
             libx265) options=(-preset medium -crf 24) ;;
           esac
+          repeats=1
+          if [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
+            repeats=3
+          fi
           for pixel_format in yuv420p yuv420p10le; do
             input="reference-$pixel_format.mkv"
-            output="$ENCODER-$pixel_format.mkv"
-            echo "encoder=$ENCODER pixel_format=$pixel_format"
-            time run_ffmpeg ffmpeg -hide_banner -nostdin -xerror -benchmark \
-              -i "$input" -map 0:v:0 -an -c:v "$ENCODER" "${options[@]}" \
-              -pix_fmt "$pixel_format" "$output"
-            test -s "$output"
-            probe="$(run_ffmpeg ffprobe -v error -select_streams v:0 \
-              -count_frames -show_entries stream=codec_name,width,height,pix_fmt,nb_read_frames \
-              -of default=noprint_wrappers=1 "$output")"
-            printf '%s\n' "$probe"
-            for expected in "codec_name=$EXPECTED_CODEC" width=1280 height=720 \
-              "pix_fmt=$pixel_format" nb_read_frames=60; do
-              grep -Fxq "$expected" <<< "$probe"
+            for ((repeat=1; repeat<=repeats; repeat++)); do
+              profiles=(baseline)
+              if (( repeats > 1 )); then
+                if (( repeat % 2 == 0 )); then
+                  profiles=(native baseline)
+                else
+                  profiles=(baseline native)
+                fi
+              fi
+              for profile in "${profiles[@]}"; do
+                output="$ENCODER-$pixel_format-$profile-$repeat.mkv"
+                echo "profile=$profile repeat=$repeat encoder=$ENCODER pixel_format=$pixel_format frames=$TEST_FRAMES"
+                time run_ffmpeg ffmpeg -hide_banner -nostdin -xerror -benchmark \
+                  -i "$input" -map 0:v:0 -an -c:v "$ENCODER" "${options[@]}" \
+                  -pix_fmt "$pixel_format" "$output"
+                test -s "$output"
+                probe="$(run_ffmpeg ffprobe -v error -select_streams v:0 \
+                  -count_frames -show_entries stream=codec_name,width,height,pix_fmt,nb_read_frames \
+                  -of default=noprint_wrappers=1 "$output")"
+                printf '%s\n' "$probe"
+                for expected in "codec_name=$EXPECTED_CODEC" width=1280 height=720 \
+                  "pix_fmt=$pixel_format" "nb_read_frames=$TEST_FRAMES"; do
+                  grep -Fxq "$expected" <<< "$probe"
+                done
+                run_ffmpeg ffmpeg -hide_banner -nostdin -v error -xerror \
+                  -i "$output" -map 0:v:0 -f null -
+                profile=baseline run_ffmpeg ffmpeg -hide_banner -nostdin -xerror \
+                  -i "$output" -i "$input" \
+                  -lavfi '[0:v][1:v]libvmaf=n_threads=4' -an -f null -
+                echo "output_bytes=$(stat -c %s "$output")"
+                echo "status=success profile=$profile repeat=$repeat encoder=$ENCODER pixel_format=$pixel_format"
+              done
             done
-            run_ffmpeg ffmpeg -hide_banner -nostdin -v error -xerror \
-              -i "$output" -map 0:v:0 -f null -
-            run_ffmpeg ffmpeg -hide_banner -nostdin -xerror \
-              -i "$output" -i "$input" \
-              -lavfi '[0:v][1:v]libvmaf=n_threads=4' -an -f null -
-            echo "output_bytes=$(stat -c %s "$output")"
-            echo "status=success encoder=$ENCODER pixel_format=$pixel_format"
           done
 
       - name: Test libaom AV1

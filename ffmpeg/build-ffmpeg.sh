@@ -1,49 +1,81 @@
 #!/usr/bin/env bash
 # Requirements: FFmpeg latest master; SVT-AV1 and VMAF stable source releases.
 # Unknowns: new FFmpeg APIs and rolling compiler/library compatibility.
-# Follow-up: same-runner CPU/LTO comparisons and standalone AVM.
+# Follow-up: SIMD ceiling, LTO, compiler comparisons and standalone AVM.
 # Optimization: Release builds, runtime SIMD dispatch, shared libraries.
 # Risks/verification: build from public sources; retain actual source revisions.
 set -euo pipefail
 
 prefix="${FFMPEG_PREFIX:-/opt/ffmpeg}"
 jobs="$(nproc)"
-src="$(mktemp -d)"
-trap 'rm -rf "$src"' EXIT
+profile="${FFMPEG_PROFILE:-baseline}"
+build="$(mktemp -d)"
+trap 'rm -rf "$build"' EXIT
+src="${FFMPEG_SOURCE_ROOT:-$build/sources}"
+mkdir -p "$src"
+native=OFF
+ffmpeg_flags=()
+if [[ "$profile" == native ]]; then
+  native=ON
+  ffmpeg_flags+=(--extra-cflags=-march=native)
+elif [[ "$profile" != baseline ]]; then
+  echo "Unsupported build profile: $profile" >&2
+  exit 2
+fi
+export CC=gcc CXX=g++
 mkdir -p "$prefix"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
-export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$prefix/lib"
 
-git clone --depth 1 --branch v4.3.1 https://github.com/AOMediaCodec/SVT-AV1.git "$src/svt-av1"
-cmake -S "$src/svt-av1" -B "$src/svt-build" -G Ninja \
+if [[ ! -d "$src/svt-av1/.git" ]]; then
+  git clone --depth 1 --branch v4.3.1 https://github.com/AOMediaCodec/SVT-AV1.git "$src/svt-av1"
+fi
+if [[ ! -d "$src/vmaf/.git" ]]; then
+  git clone --depth 1 --branch v3.2.0 https://github.com/Netflix/vmaf.git "$src/vmaf"
+fi
+if [[ ! -d "$src/ffmpeg/.git" ]]; then
+  git clone --depth 1 --branch master https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg"
+fi
+echo "build_profile=$profile"
+time (
+
+cmake -S "$src/svt-av1" -B "$build/svt-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
   -DBUILD_SHARED_LIBS=ON -DBUILD_APPS=OFF -DBUILD_TESTING=OFF \
-  -DCOMPILE_C_ONLY=OFF -DNATIVE=OFF -DSVT_AV1_LTO=OFF
-cmake --build "$src/svt-build" --parallel "$jobs"
-cmake --install "$src/svt-build"
+  -DCOMPILE_C_ONLY=OFF -DNATIVE="$native" -DSVT_AV1_LTO=OFF
+if [[ "$profile" == native ]]; then
+  grep -m 1 -- '-march=native' "$build/svt-build/build.ninja"
+fi
+cmake --build "$build/svt-build" --parallel "$jobs"
+cmake --install "$build/svt-build"
 
-git clone --depth 1 --branch v3.2.0 https://github.com/Netflix/vmaf.git "$src/vmaf"
-meson setup "$src/vmaf-build" "$src/vmaf/libvmaf" \
+meson setup "$build/vmaf-build" "$src/vmaf/libvmaf" \
   --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
   -Denable_tests=false -Denable_docs=false -Denable_tools=false \
   -Denable_asm=true -Dbuilt_in_models=true
-meson compile -C "$src/vmaf-build" -j "$jobs"
-meson install -C "$src/vmaf-build"
+meson compile -C "$build/vmaf-build" -j "$jobs"
+meson install -C "$build/vmaf-build"
 
-git clone --depth 1 --branch master https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg"
-cd "$src/ffmpeg"
-./configure --prefix="$prefix" --libdir="$prefix/lib" \
+mkdir -p "$build/ffmpeg-build"
+cd "$build/ffmpeg-build"
+"$src/ffmpeg/configure" --prefix="$prefix" --libdir="$prefix/lib" \
+  "${ffmpeg_flags[@]}" \
   --enable-shared --disable-static --disable-debug --disable-doc --disable-ffplay \
   --enable-gpl --enable-version3 \
   --enable-libsvtav1 --enable-libaom --enable-libx265 --enable-libx264 \
   --enable-libdav1d --enable-libvmaf
+if [[ "$profile" == native ]]; then
+  grep -m 1 -- '-march=native' ffbuild/config.mak
+fi
 make -j"$jobs"
 make install
+)
 
 {
+  printf 'profile=%s\n' "$profile"
   printf 'FFmpeg='
-  git rev-parse HEAD
+  git -C "$src/ffmpeg" rev-parse HEAD
   printf 'SVT-AV1='
   git -C "$src/svt-av1" rev-parse HEAD
   printf 'VMAF='
