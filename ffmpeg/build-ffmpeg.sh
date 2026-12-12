@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: FFmpeg latest master; SVT-AV1 and VMAF stable source releases.
 # Unknowns: new FFmpeg APIs and rolling compiler/library compatibility.
-# Follow-up: SIMD ceiling, LTO, compiler comparisons and standalone AVM.
+# Follow-up: compiler comparisons and standalone AVM.
 # Optimization: Release builds, runtime SIMD dispatch, shared libraries.
 # Risks/verification: build from public sources; retain actual source revisions.
 set -euo pipefail
@@ -14,10 +14,14 @@ trap 'rm -rf "$build"' EXIT
 src="${FFMPEG_SOURCE_ROOT:-$build/sources}"
 mkdir -p "$src"
 native=OFF
+lto=OFF
 ffmpeg_flags=()
 if [[ "$profile" == native ]]; then
   native=ON
   ffmpeg_flags+=(--extra-cflags=-march=native)
+elif [[ "$profile" == lto ]]; then
+  lto=ON
+  ffmpeg_flags+=(--enable-lto=auto)
 elif [[ "$profile" != baseline ]]; then
   echo "Unsupported build profile: $profile" >&2
   exit 2
@@ -43,9 +47,11 @@ cmake -S "$src/svt-av1" -B "$build/svt-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
   -DBUILD_SHARED_LIBS=ON -DBUILD_APPS=OFF -DBUILD_TESTING=OFF \
-  -DCOMPILE_C_ONLY=OFF -DNATIVE="$native" -DSVT_AV1_LTO=OFF
+  -DCOMPILE_C_ONLY=OFF -DNATIVE="$native" -DSVT_AV1_LTO="$lto"
 if [[ "$profile" == native ]]; then
   grep -m 1 -- '-march=native' "$build/svt-build/build.ninja"
+elif [[ "$profile" == lto ]]; then
+  grep -m 1 -E '^[[:space:]]+FLAGS = .* -flto' "$build/svt-build/build.ninja"
 fi
 cmake --build "$build/svt-build" --parallel "$jobs"
 cmake --install "$build/svt-build"
@@ -67,6 +73,8 @@ cd "$build/ffmpeg-build"
   --enable-libdav1d --enable-libvmaf
 if [[ "$profile" == native ]]; then
   grep -m 1 -- '-march=native' ffbuild/config.mak
+elif [[ "$profile" == lto ]]; then
+  grep -E '^(CFLAGS|LDFLAGS|LTOFLAGS)[[:space:]]*[:+?]?=.*-flto' ffbuild/config.mak
 fi
 make -j"$jobs"
 make install

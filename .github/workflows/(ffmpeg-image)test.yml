@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: LTO, compiler comparisons, then standalone AVM.
+# Follow-up: compiler comparisons, then standalone AVM.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - lto
           - simd
           - compare
           - baseline
@@ -41,7 +42,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'simd' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'lto' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -116,14 +117,17 @@ jobs:
           printf 'FFMPEG_PREFIX=%s\n' "$FFMPEG_PREFIX" >> "$GITHUB_ENV"
           printf 'LD_LIBRARY_PATH=%s/lib:%s\n' "$FFMPEG_PREFIX" "${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Build GCC march=native variant
-        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'compare'
+      - name: Build GCC optimized variant
+        if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'compare' || env.OPTIMIZATION == 'lto')
         timeout-minutes: 65
         run: |
           set -euo pipefail
-          export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-native"
-          export FFMPEG_SOURCE_ROOT="$RUNNER_TEMP/ffmpeg-sources"
           export FFMPEG_PROFILE=native
+          if [[ "$OPTIMIZATION" == lto ]]; then
+            export FFMPEG_PROFILE=lto
+          fi
+          export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-$FFMPEG_PROFILE"
+          export FFMPEG_SOURCE_ROOT="$RUNNER_TEMP/ffmpeg-sources"
           bash ffmpeg/build-ffmpeg.sh
           LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib" "$FFMPEG_PREFIX/bin/ffmpeg" -version
           cat "$FFMPEG_PREFIX/build-info.txt"
@@ -192,8 +196,8 @@ jobs:
           run_ffmpeg() {
             if [[ "$ROUTE" == native ]]; then
               local prefix="$FFMPEG_PREFIX"
-              if [[ "$profile" == native ]]; then
-                prefix="$RUNNER_TEMP/ffmpeg-native"
+              if [[ "$profile" == native || "$profile" == lto ]]; then
+                prefix="$RUNNER_TEMP/ffmpeg-$profile"
               fi
               local program="$1"
               shift
@@ -211,7 +215,11 @@ jobs:
           esac
           repeats=1
           simd_compare=false
-          if [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
+          variant=native
+          if [[ "$OPTIMIZATION" == lto ]]; then
+            variant=lto
+          fi
+          if [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto ) ]]; then
             repeats=3
           elif [[ "$ROUTE" == native && "$OPTIMIZATION" == simd ]]; then
             if grep -qw avx512f /proc/cpuinfo; then
@@ -231,11 +239,11 @@ jobs:
                 else
                   profiles=(avx2 max)
                 fi
-              elif [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
+              elif [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto ) ]]; then
                 if (( repeat % 2 == 0 )); then
-                  profiles=(native baseline)
+                  profiles=("$variant" baseline)
                 else
-                  profiles=(baseline native)
+                  profiles=(baseline "$variant")
                 fi
               elif [[ "$ROUTE" == native && "$OPTIMIZATION" == simd ]]; then
                 profiles=(max)
