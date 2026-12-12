@@ -198,7 +198,7 @@ jobs:
           cd "$RUNNER_TEMP/avm-test"
           ffmpeg -hide_banner -nostdin -xerror \
             -f lavfi -i testsrc2=size=640x360:rate=30 -frames:v 16 -an \
-            -pix_fmt yuv420p10le -f yuv4mpegpipe reference.y4m
+            -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe reference.y4m
           time avmenc --codec=av2 --good --passes=1 --threads=4 \
             --cpu-used=9 --end-usage=q --qp=128 --bit-depth=10 \
             --input-bit-depth=10 --limit=16 --test-decode=fatal \
