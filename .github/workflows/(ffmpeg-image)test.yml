@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: calibrated same-quality comparison and representative video sources.
+# Follow-up: overlapping quality ranges, independent bit-depth and AVM parallelism research.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - representative
           - calibrate
           - rd
           - avm
@@ -46,7 +47,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'calibrate' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'representative' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -171,6 +172,104 @@ jobs:
             docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -filters
             docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
           fi
+
+      - name: F4-B1 representative source rate-distortion
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'representative'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ffmpeg-representative"
+          cd "$RUNNER_TEMP/ffmpeg-representative"
+
+          # Public source references, downloaded only once, never published.
+          echo "Sintel: (C) Blender Foundation | www.sintel.org | CC BY 3.0 | https://durian.blender.org/sharing/"
+          echo "FourPeople: public domain per https://media.xiph.org/video/derf/"
+          curl --fail --location --retry 2 --connect-timeout 20 --max-time 300 \
+            --output sintel.y4m.xz \
+            https://media.xiph.org/video/derf/y4m/sintel_trailer_2k_480p24.y4m.xz
+          xz -d sintel.y4m.xz
+          curl --fail --location --retry 2 --connect-timeout 20 --max-time 300 \
+            --output fourpeople.y4m \
+            https://media.xiph.org/video/derf/y4m/FourPeople_1280x720_60.y4m
+
+          for sample in sintel fourpeople; do
+            input="$sample.y4m"
+            source_probe="$(ffprobe -v error -select_streams v:0 -count_frames \
+              -show_entries stream=width,height,pix_fmt,r_frame_rate,nb_read_frames,color_range,color_space,color_transfer,color_primaries,chroma_location,field_order \
+              -of json "$input")"
+            printf '%s\n' "$source_probe"
+            source_info="$(python3 -c '
+          import json, sys
+          from fractions import Fraction
+          s = json.load(sys.stdin)["streams"][0]
+          fps = Fraction(s["r_frame_rate"])
+          assert fps > 0
+          assert s["pix_fmt"] in ("yuv420p", "yuv420p10le"), s["pix_fmt"]
+          assert s.get("field_order") in ("progressive", "unknown", None)
+          limit = fps.numerator * 60 // fps.denominator
+          raw = s.get("nb_read_frames")
+          total = int(raw) if raw is not None and raw != "N/A" else -1
+          frames = min(total, limit) if total >= 0 else limit
+          assert frames > 0
+          print(s["width"], s["height"], s["pix_fmt"], fps.numerator, fps.denominator, total, frames)
+          ' <<< "$source_probe")"
+            read -r width height pixel_format fps_num fps_den source_frames frames <<< "$source_info"
+            echo "sample=$sample width=$width height=$height pixel_format=$pixel_format fps=$fps_num/$fps_den source_frames=$source_frames frame_limit=$frames"
+            actual_frames=0
+            for encoder in libsvtav1 libaom-av1 libx265; do
+              case "$encoder" in
+                libsvtav1) options=(-preset 6); qualities=(24 30 36); codec=av1 ;;
+                libaom-av1) options=(-cpu-used 6 -b:v 0 -row-mt 1); qualities=(24 30 36); codec=av1 ;;
+                libx265) options=(-preset medium); qualities=(18 24 30); codec=hevc ;;
+              esac
+              for crf in "${qualities[@]}"; do
+                label="$sample-$encoder-$crf"
+                output="$label.mkv"
+                echo "sample=$sample encoder=$encoder crf=$crf pixel_format=$pixel_format frame_limit=$frames"
+                time ffmpeg -hide_banner -nostdin -xerror -benchmark \
+                  -i "$input" -map 0:v:0 -an -c:v "$encoder" "${options[@]}" \
+                  -crf "$crf" -pix_fmt "+$pixel_format" -fps_mode passthrough \
+                  -frames:v "$frames" "$output"
+                test -s "$output"
+                probe="$(ffprobe -v error -select_streams v:0 \
+                  -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate,color_range,color_space,color_transfer,color_primaries,chroma_location \
+                  -of default=noprint_wrappers=1 "$output")"
+                printf '%s\n' "$probe"
+                for expected in "codec_name=$codec" "width=$width" "height=$height" \
+                  "pix_fmt=$pixel_format" "r_frame_rate=$fps_num/$fps_den"; do
+                  grep -Fxq "$expected" <<< "$probe"
+                done
+
+                echo "decode=$label"
+                progress="$(ffmpeg -hide_banner -nostdin -xerror -benchmark -nostats \
+                  -progress pipe:1 -i "$output" -map 0:v:0 -an \
+                  -fps_mode passthrough -f null -)"
+                decoded_frames="$(awk -F= '/^frame=/{n=$2} END {print n}' <<< "$progress")"
+                [[ "$decoded_frames" =~ ^[0-9]+$ ]]
+                (( decoded_frames > 0 && decoded_frames <= frames ))
+                if (( source_frames >= 0 )); then
+                  (( decoded_frames == frames ))
+                fi
+                if (( actual_frames == 0 )); then
+                  actual_frames="$decoded_frames"
+                fi
+                (( decoded_frames == actual_frames ))
+
+                echo "metric_case=$label decoded_frames=$decoded_frames"
+                align="settb=expr=$fps_den/$fps_num,setpts=N"
+                ffmpeg -hide_banner -nostdin -xerror \
+                  -i "$output" -i "$input" \
+                  -filter_complex "[0:v]$align,split=3[dv][dp][ds];[1:v]trim=end_frame=$actual_frames,$align,split=3[rv][rp][rs];[dv][rv]libvmaf=n_threads=4:shortest=1:repeatlast=0:log_fmt=json:log_path=$label.json[v];[dp][rp]psnr=shortest=1:repeatlast=0[p];[ds][rs]ssim=shortest=1:repeatlast=0[s]" \
+                  -map '[v]' -map '[p]' -map '[s]' -an -f null -
+                python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); n=len(d["frames"]); print("metric_frames=%d vmaf=%.6f" % (n, d["pooled_metrics"]["vmaf"]["mean"])); sys.exit(n != int(sys.argv[2]))' \
+                  "$label.json" "$actual_frames"
+                echo "output_bytes=$(stat -c %s "$output")"
+                ffprobe -v error -select_streams v:0 -show_entries packet=size \
+                  -of csv=p=0 "$output" | awk '{total += $1} END {printf "packet_bytes=%.0f\n", total}'
+                echo "status=success sample=$sample encoder=$encoder crf=$crf pixel_format=$pixel_format frames=$actual_frames"
+              done
+            done
+          done
 
       - name: F4-A-F1 calibrate quality measurement
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'calibrate'
@@ -329,7 +428,7 @@ jobs:
           done
 
       - name: Generate synthetic references
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative')
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
@@ -356,7 +455,7 @@ jobs:
           done
 
       - name: Test SVT-AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative')
         env:
           ENCODER: libsvtav1
           EXPECTED_CODEC: av1
@@ -449,14 +548,14 @@ jobs:
           done
 
       - name: Test libaom AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative')
         env:
           ENCODER: libaom-av1
           EXPECTED_CODEC: av1
         run: *encode_test
 
       - name: Test x265 HEVC
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative')
         env:
           ENCODER: libx265
           EXPECTED_CODEC: hevc
