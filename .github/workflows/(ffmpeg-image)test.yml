@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: compiler comparisons, then standalone AVM.
+# Follow-up: standalone AVM and compression parameter experiments.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - clang
           - lto
           - simd
           - compare
@@ -42,7 +43,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'lto' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'clang' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -104,6 +105,14 @@ jobs:
             build-essential ca-certificates git cmake ninja-build meson pkg-config \
             nasm yasm xxd python3 libaom-dev libdav1d-dev libx264-dev libx265-dev
 
+      - name: Install Clang
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'clang'
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang
+          clang --version
+          clang++ --version
+
       - name: Build FFmpeg on Runner
         if: env.ROUTE == 'native'
         id: ffmpeg_native_build
@@ -117,14 +126,14 @@ jobs:
           printf 'FFMPEG_PREFIX=%s\n' "$FFMPEG_PREFIX" >> "$GITHUB_ENV"
           printf 'LD_LIBRARY_PATH=%s/lib:%s\n' "$FFMPEG_PREFIX" "${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
-      - name: Build GCC optimized variant
-        if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'compare' || env.OPTIMIZATION == 'lto')
+      - name: Build comparison variant
+        if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'compare' || env.OPTIMIZATION == 'lto' || env.OPTIMIZATION == 'clang')
         timeout-minutes: 65
         run: |
           set -euo pipefail
           export FFMPEG_PROFILE=native
-          if [[ "$OPTIMIZATION" == lto ]]; then
-            export FFMPEG_PROFILE=lto
+          if [[ "$OPTIMIZATION" == lto || "$OPTIMIZATION" == clang ]]; then
+            export FFMPEG_PROFILE="$OPTIMIZATION"
           fi
           export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-$FFMPEG_PROFILE"
           export FFMPEG_SOURCE_ROOT="$RUNNER_TEMP/ffmpeg-sources"
@@ -196,7 +205,7 @@ jobs:
           run_ffmpeg() {
             if [[ "$ROUTE" == native ]]; then
               local prefix="$FFMPEG_PREFIX"
-              if [[ "$profile" == native || "$profile" == lto ]]; then
+              if [[ "$profile" == native || "$profile" == lto || "$profile" == clang ]]; then
                 prefix="$RUNNER_TEMP/ffmpeg-$profile"
               fi
               local program="$1"
@@ -216,10 +225,10 @@ jobs:
           repeats=1
           simd_compare=false
           variant=native
-          if [[ "$OPTIMIZATION" == lto ]]; then
-            variant=lto
+          if [[ "$OPTIMIZATION" == lto || "$OPTIMIZATION" == clang ]]; then
+            variant="$OPTIMIZATION"
           fi
-          if [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto ) ]]; then
+          if [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto || "$OPTIMIZATION" == clang ) ]]; then
             repeats=3
           elif [[ "$ROUTE" == native && "$OPTIMIZATION" == simd ]]; then
             if grep -qw avx512f /proc/cpuinfo; then
@@ -239,7 +248,7 @@ jobs:
                 else
                   profiles=(avx2 max)
                 fi
-              elif [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto ) ]]; then
+              elif [[ "$ROUTE" == native && ( "$OPTIMIZATION" == compare || "$OPTIMIZATION" == lto || "$OPTIMIZATION" == clang ) ]]; then
                 if (( repeat % 2 == 0 )); then
                   profiles=("$variant" baseline)
                 else

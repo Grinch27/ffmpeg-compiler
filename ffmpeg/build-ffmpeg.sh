@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Requirements: FFmpeg latest master; SVT-AV1 and VMAF stable source releases.
 # Unknowns: new FFmpeg APIs and rolling compiler/library compatibility.
-# Follow-up: compiler comparisons and standalone AVM.
+# Follow-up: standalone AVM and compression parameter experiments.
 # Optimization: Release builds, runtime SIMD dispatch, shared libraries.
 # Risks/verification: build from public sources; retain actual source revisions.
 set -euo pipefail
@@ -22,11 +22,14 @@ if [[ "$profile" == native ]]; then
 elif [[ "$profile" == lto ]]; then
   lto=ON
   ffmpeg_flags+=(--enable-lto=auto)
-elif [[ "$profile" != baseline ]]; then
+elif [[ "$profile" != baseline && "$profile" != clang ]]; then
   echo "Unsupported build profile: $profile" >&2
   exit 2
 fi
 export CC=gcc CXX=g++
+if [[ "$profile" == clang ]]; then
+  export CC=clang CXX=clang++
+fi
 mkdir -p "$prefix"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
 export LD_LIBRARY_PATH="$prefix/lib"
@@ -41,6 +44,8 @@ if [[ ! -d "$src/ffmpeg/.git" ]]; then
   git clone --depth 1 --branch master https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg"
 fi
 echo "build_profile=$profile"
+"$CC" --version
+"$CXX" --version
 time (
 
 cmake -S "$src/svt-av1" -B "$build/svt-build" -G Ninja \
@@ -56,7 +61,7 @@ fi
 cmake --build "$build/svt-build" --parallel "$jobs"
 cmake --install "$build/svt-build"
 
-meson setup "$build/vmaf-build" "$src/vmaf/libvmaf" \
+CC=gcc CXX=g++ meson setup "$build/vmaf-build" "$src/vmaf/libvmaf" \
   --prefix "$prefix" --libdir lib --buildtype release --default-library shared \
   -Denable_tests=false -Denable_docs=false -Denable_tools=false \
   -Denable_asm=true -Dbuilt_in_models=true
@@ -66,6 +71,7 @@ meson install -C "$build/vmaf-build"
 mkdir -p "$build/ffmpeg-build"
 cd "$build/ffmpeg-build"
 "$src/ffmpeg/configure" --prefix="$prefix" --libdir="$prefix/lib" \
+  --cc="$CC" --cxx="$CXX" \
   "${ffmpeg_flags[@]}" \
   --enable-shared --disable-static --disable-debug --disable-doc --disable-ffplay \
   --enable-gpl --enable-version3 \
@@ -92,5 +98,7 @@ make install
     printf '%s=' "$library"
     pkg-config --modversion "$library"
   done
-  gcc --version
+  printf 'CC=%s\nCXX=%s\n' "$CC" "$CXX"
+  "$CC" --version
+  "$CXX" --version
 } | tee "$prefix/build-info.txt"
