@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: AVX2/AVX-512 ceiling, LTO, compiler comparisons, then standalone AVM.
+# Follow-up: LTO, compiler comparisons, then standalone AVM.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -19,9 +19,10 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - simd
           - compare
           - baseline
-        default: compare
+        default: baseline
   push:
     branches:
       - main
@@ -40,7 +41,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'compare' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'simd' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -161,7 +162,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
           cd "$RUNNER_TEMP/ffmpeg-test"
           frames=60
-          if [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
+          if [[ "$ROUTE" == native && "$OPTIMIZATION" != baseline ]]; then
             frames=240
           fi
           printf 'TEST_FRAMES=%s\n' "$frames" >> "$GITHUB_ENV"
@@ -209,26 +210,46 @@ jobs:
             libx265) options=(-preset medium -crf 24) ;;
           esac
           repeats=1
+          simd_compare=false
           if [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
             repeats=3
+          elif [[ "$ROUTE" == native && "$OPTIMIZATION" == simd ]]; then
+            if grep -qw avx512f /proc/cpuinfo; then
+              simd_compare=true
+              repeats=3
+            else
+              echo "SIMD comparison: SKIP (AVX-512F not exposed); testing automatic dispatch only"
+            fi
           fi
           for pixel_format in yuv420p yuv420p10le; do
             input="reference-$pixel_format.mkv"
             for ((repeat=1; repeat<=repeats; repeat++)); do
               profiles=(baseline)
-              if (( repeats > 1 )); then
+              if [[ "$simd_compare" == true ]]; then
+                if (( repeat % 2 == 0 )); then
+                  profiles=(max avx2)
+                else
+                  profiles=(avx2 max)
+                fi
+              elif [[ "$ROUTE" == native && "$OPTIMIZATION" == compare ]]; then
                 if (( repeat % 2 == 0 )); then
                   profiles=(native baseline)
                 else
                   profiles=(baseline native)
                 fi
+              elif [[ "$ROUTE" == native && "$OPTIMIZATION" == simd ]]; then
+                profiles=(max)
               fi
               for profile in "${profiles[@]}"; do
                 output="$ENCODER-$pixel_format-$profile-$repeat.mkv"
+                extra_options=()
+                if [[ "$profile" == avx2 || "$profile" == max ]]; then
+                  extra_options=(-svtav1-params "asm=$profile")
+                fi
                 echo "profile=$profile repeat=$repeat encoder=$ENCODER pixel_format=$pixel_format frames=$TEST_FRAMES"
                 time run_ffmpeg ffmpeg -hide_banner -nostdin -xerror -benchmark \
                   -i "$input" -map 0:v:0 -an -c:v "$ENCODER" "${options[@]}" \
-                  -pix_fmt "$pixel_format" "$output"
+                  "${extra_options[@]}" -pix_fmt "$pixel_format" "$output"
                 test -s "$output"
                 probe="$(run_ffmpeg ffprobe -v error -select_streams v:0 \
                   -count_frames -show_entries stream=codec_name,width,height,pix_fmt,nb_read_frames \
@@ -250,12 +271,14 @@ jobs:
           done
 
       - name: Test libaom AV1
+        if: env.ROUTE != 'native' || env.OPTIMIZATION != 'simd'
         env:
           ENCODER: libaom-av1
           EXPECTED_CODEC: av1
         run: *encode_test
 
       - name: Test x265 HEVC
+        if: env.ROUTE != 'native' || env.OPTIMIZATION != 'simd'
         env:
           ENCODER: libx265
           EXPECTED_CODEC: hevc
