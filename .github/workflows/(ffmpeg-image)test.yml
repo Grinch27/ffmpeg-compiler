@@ -1,6 +1,6 @@
 # Requirements: native-first FFmpeg build and synthetic codec experiments.
 # Unknowns: rolling Ubuntu packages, upstream master compatibility, runner CPU.
-# Follow-up: representative longer samples and overlapping quality ranges.
+# Follow-up: calibrated same-quality comparison and representative video sources.
 # Optimization: one native amd64 runner, optional Docker; shared build and tests.
 # Risks/verification: no secrets, registry push, private media or GPU assumption.
 name: "(ffmpeg-image)test"
@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - calibrate
           - rd
           - avm
           - clang
@@ -45,7 +46,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'rd' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'calibrate' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -171,6 +172,68 @@ jobs:
             docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
           fi
 
+      - name: F4-A-F1 calibrate quality measurement
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'calibrate'
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ffmpeg-calibration"
+          cd "$RUNNER_TEMP/ffmpeg-calibration"
+          fps=30
+          duration=60
+          frames=$((fps * duration))
+          echo "sample_fps=$fps sample_seconds=$duration sample_frames=$frames"
+          ffmpeg -hide_banner -nostdin -xerror \
+            -f lavfi -i "testsrc2=size=640x360:rate=$fps" -frames:v "$frames" -an \
+            -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe reference.y4m
+
+          time ffmpeg -hide_banner -nostdin -xerror -benchmark \
+            -i reference.y4m -map 0:v:0 -an -c:v ffv1 -pix_fmt yuv420p10le lossless.mkv
+          time ffmpeg -hide_banner -nostdin -xerror -benchmark \
+            -i reference.y4m -map 0:v:0 -an -c:v libsvtav1 -preset 6 -crf 30 \
+            -pix_fmt yuv420p10le svtav1.mkv
+
+          for input in reference.y4m lossless.mkv svtav1.mkv; do
+            echo "probe=$input"
+            probe="$(ffprobe -v error -select_streams v:0 -count_frames \
+              -show_entries stream=codec_name,width,height,pix_fmt,color_range,chroma_location,r_frame_rate,time_base,nb_read_frames \
+              -of default=noprint_wrappers=1 "$input")"
+            printf '%s\n' "$probe"
+            for expected in width=640 height=360 pix_fmt=yuv420p10le \
+              "r_frame_rate=$fps/1" "nb_read_frames=$frames"; do
+              grep -Fxq "$expected" <<< "$probe"
+            done
+            echo "output_bytes=$(stat -c %s "$input")"
+            ffprobe -v error -select_streams v:0 -read_intervals '%+1' \
+              -show_entries frame=best_effort_timestamp_time -of csv=p=0 "$input" \
+              | sed -n '1,8p'
+          done
+
+          evaluate() {
+            local input="$1" mode="$2" label="$3" prep
+            case "$mode" in
+              direct) prep=null ;;
+              aligned) prep="settb=expr=1/$fps,setpts=N" ;;
+              aligned_limited) prep="settb=expr=1/$fps,setpts=N,setrange=limited" ;;
+            esac
+            echo "metric_case=$label mode=$mode input=$input"
+            ffmpeg -hide_banner -nostdin -xerror \
+              -i "$input" -i reference.y4m \
+              -filter_complex "[0:v]$prep,split=3[dv][dp][ds];[1:v]$prep,split=3[rv][rp][rs];[dv][rv]libvmaf=n_threads=4:log_fmt=json:log_path=$label.json[v];[dp][rp]psnr[p];[ds][rs]ssim[s]" \
+              -map '[v]' -map '[p]' -map '[s]' -an -f null -
+            python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); n=len(d["frames"]); print("metric_frames=%d vmaf=%.6f" % (n, d["pooled_metrics"]["vmaf"]["mean"])); sys.exit(n != int(sys.argv[2]))' \
+              "$label.json" "$frames"
+            echo "status=success metric_case=$label"
+          }
+
+          evaluate reference.y4m direct self
+          evaluate lossless.mkv direct ffv1-direct
+          evaluate lossless.mkv aligned ffv1-aligned
+          evaluate lossless.mkv aligned_limited ffv1-aligned-limited
+          evaluate svtav1.mkv direct svt-direct
+          evaluate svtav1.mkv aligned svt-aligned
+          evaluate svtav1.mkv aligned_limited svt-aligned-limited
+
       - name: Build AVM reference tools
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'avm' || env.OPTIMIZATION == 'rd')
         timeout-minutes: 45
@@ -266,7 +329,7 @@ jobs:
           done
 
       - name: Generate synthetic references
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
@@ -293,7 +356,7 @@ jobs:
           done
 
       - name: Test SVT-AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
         env:
           ENCODER: libsvtav1
           EXPECTED_CODEC: av1
@@ -386,14 +449,14 @@ jobs:
           done
 
       - name: Test libaom AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
         env:
           ENCODER: libaom-av1
           EXPECTED_CODEC: av1
         run: *encode_test
 
       - name: Test x265 HEVC
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate')
         env:
           ENCODER: libx265
           EXPECTED_CODEC: hevc
