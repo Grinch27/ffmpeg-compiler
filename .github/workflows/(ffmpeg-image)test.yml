@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - svt-equal-quality
           - svt-parameters
           - representative-retry
           - representative
@@ -49,7 +50,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'svt-parameters' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'svt-equal-quality' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -176,7 +177,7 @@ jobs:
           fi
 
       - name: F4-B1 and F4-B3 representative source rate-distortion
-        if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'representative' || env.OPTIMIZATION == 'representative-retry' || env.OPTIMIZATION == 'svt-parameters')
+        if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'representative' || env.OPTIMIZATION == 'representative-retry' || env.OPTIMIZATION == 'svt-parameters' || env.OPTIMIZATION == 'svt-equal-quality')
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -195,7 +196,7 @@ jobs:
             https://media.xiph.org/video/derf/y4m/FourPeople_1280x720_60.y4m
 
           encoders=(libsvtav1 libaom-av1 libx265)
-          if [[ "$OPTIMIZATION" == svt-parameters ]]; then
+          if [[ "$OPTIMIZATION" == svt-parameters || "$OPTIMIZATION" == svt-equal-quality ]]; then
             encoders=(libsvtav1)
           fi
 
@@ -240,12 +241,18 @@ jobs:
               if [[ "$OPTIMIZATION" == svt-parameters ]]; then
                 # Preset:Tune:CRF; baseline first, then one variable at a time.
                 qualities=(6:1:30 4:1:30 8:1:30 6:0:30 6:5:30)
+              elif [[ "$OPTIMIZATION" == svt-equal-quality ]]; then
+                # Preset:Tune:CRF; same-runner baseline and targeted quality samples.
+                case "$sample" in
+                  sintel) qualities=(6:1:30 4:1:31 8:1:28 6:5:36) ;;
+                  fourpeople) qualities=(6:1:30 4:1:29 8:1:28 6:5:36) ;;
+                esac
               fi
               for quality in "${qualities[@]}"; do
                 crf="$quality"
                 profile=""
                 label="$sample-$encoder-$crf"
-                if [[ "$OPTIMIZATION" == svt-parameters ]]; then
+                if [[ "$OPTIMIZATION" == svt-parameters || "$OPTIMIZATION" == svt-equal-quality ]]; then
                   IFS=: read -r preset tune crf <<< "$quality"
                   options=(-preset "$preset" -svtav1-params "tune=$tune")
                   profile=" preset=$preset tune=$tune"
@@ -455,7 +462,7 @@ jobs:
           done
 
       - name: Generate synthetic references
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
@@ -482,7 +489,7 @@ jobs:
           done
 
       - name: Test SVT-AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
         env:
           ENCODER: libsvtav1
           EXPECTED_CODEC: av1
@@ -575,14 +582,14 @@ jobs:
           done
 
       - name: Test libaom AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
         env:
           ENCODER: libaom-av1
           EXPECTED_CODEC: av1
         run: *encode_test
 
       - name: Test x265 HEVC
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
         env:
           ENCODER: libx265
           EXPECTED_CODEC: hevc
