@@ -18,6 +18,10 @@
 # CAMBI: https://github.com/Netflix/vmaf/blob/master/resource/doc/cambi.md
 #   4K viewing models and banding; record actual version/model, never mix scores.
 # F4-D1-F1: six native 4K60/3600-frame samples; preserve per-case raw evidence.
+# F4-D1-F2: no explicit Step-level timeout-minutes anywhere in this workflow.
+# Retain Job-level limits and operation-specific network timeouts.
+# Publish encode/decode evidence first; update the same JSON after full metrics.
+# Partial evidence is not eligible for final video selection; no interim MP4 uploads.
 #   Only after all six pass, publish one video: minimum output packet bytes among
 #   candidates no worse than P6/T1/CRF30 on VMAF mean/P5, PSNR average and SSIM.
 #   This is a conservative measured-quality rule, not a subjective optimum.
@@ -133,7 +137,6 @@ jobs:
 
       - name: F4-D private source credential preflight
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
-        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.READONLY }}
           GH_RELEASE_WRITE_TOKEN: ${{ secrets.WRITEONLY }}
@@ -160,7 +163,6 @@ jobs:
       - name: Build FFmpeg on Runner
         if: env.ROUTE == 'native'
         id: ffmpeg_native_build
-        timeout-minutes: 65
         run: |
           set -euo pipefail
           export FFMPEG_PREFIX="$RUNNER_TEMP/ffmpeg-install"
@@ -172,7 +174,6 @@ jobs:
 
       - name: Build comparison variant
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'compare' || env.OPTIMIZATION == 'lto' || env.OPTIMIZATION == 'clang')
-        timeout-minutes: 65
         run: |
           set -euo pipefail
           export FFMPEG_PROFILE=native
@@ -188,7 +189,6 @@ jobs:
       - name: Build FFmpeg image
         if: env.ROUTE == 'container'
         id: ffmpeg_image_build
-        timeout-minutes: 65
         run: |
           set -euo pipefail
           docker buildx build --builder default --platform linux/amd64 \
@@ -215,7 +215,6 @@ jobs:
 
       - name: F4-D0 reconstruct private source
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
-        timeout-minutes: 35
         env:
           GH_TOKEN: ${{ secrets.READONLY }}
         run: |
@@ -223,7 +222,6 @@ jobs:
 
       - name: F4-D1-F1 native benchmark and per-case evidence
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
-        timeout-minutes: 120
         env:
           GH_TOKEN: ${{ secrets.READONLY }}
           GH_RELEASE_WRITE_TOKEN: ${{ secrets.WRITEONLY }}
@@ -232,7 +230,6 @@ jobs:
 
       - name: F4-D1 publish selected video and consolidated reports
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
-        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ secrets.READONLY }}
           GH_RELEASE_WRITE_TOKEN: ${{ secrets.WRITEONLY }}
@@ -241,7 +238,6 @@ jobs:
 
       - name: F4-B1 and F4-B3 representative source rate-distortion
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'representative' || env.OPTIMIZATION == 'representative-retry' || env.OPTIMIZATION == 'svt-parameters' || env.OPTIMIZATION == 'svt-equal-quality')
-        timeout-minutes: 45
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-representative"
@@ -370,7 +366,6 @@ jobs:
 
       - name: F4-A-F1 calibrate quality measurement
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'calibrate'
-        timeout-minutes: 30
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-calibration"
@@ -432,7 +427,6 @@ jobs:
 
       - name: Build AVM reference tools
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'avm' || env.OPTIMIZATION == 'rd')
-        timeout-minutes: 45
         run: |
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends perl
@@ -451,7 +445,6 @@ jobs:
 
       - name: Test standalone AV2 and AV2 parameters
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'avm' || env.OPTIMIZATION == 'rd')
-        timeout-minutes: 30
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/avm-test"
@@ -491,7 +484,6 @@ jobs:
 
       - name: F4 same-source rate-distortion pilot
         if: env.ROUTE == 'native' && env.OPTIMIZATION == 'rd'
-        timeout-minutes: 15
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/avm-test"

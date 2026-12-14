@@ -6,6 +6,7 @@
 # Risks/verification: scoped same-name replacement; stage before deleting old derived asset.
 # Pending: real GitHub bracket preservation and 4K60 execution; never overwrite source/history.
 # Publish all case evidence, but only the final quality-constrained smallest video.
+# F4-D1-F2: persist encoded/decoded evidence before metric calculation.
 # Follow-up: native 4K VMAF, XPSNR and CAMBI capability research; retain current model.
 """F4-D0/D1 private sample benchmark; separate credential-bearing phases."""
 
@@ -66,7 +67,7 @@ SOURCE = {
         '405894f98f59a895c41497db6d6ce264d6daa6ac4ed5f9e06418094a09b7121a',
     ],
 }
-APPROVED_BEFORE = '9647e32fb2875ca995a3fc8fdea5483456c49ec5'
+APPROVED_BEFORE = 'bb7c987941ccbb6599a998abdee021e56556197c'
 # Immutable protection of the 17 pre-experiment assets, even if later renamed.
 PROTECTED_ASSET_IDS = frozenset({672545382, 672545327, 678667447, 678667374,
     678564721, 678564407, 678564891, 678564546, 678564655, 671802815,
@@ -332,13 +333,16 @@ def encoding_statistics(work, label, n):
     return result
 
 
-def evidence_files(work, label, name):
+def evidence_files(work, label, name, *, complete=True):
     names = ['source-probe.json', 'source-motion.txt', 'decode-source.mp4.log',
              'decode-source.mp4.progress', 'decode-source.mp4.command.json',
-             f'probe-{name}.json', f'packets-{name}.json', f'metric-{name}.json',
-             f'psnr-{name}.txt', f'ssim-{name}.txt', f'enc-pre-{label}.txt',
+             f'probe-{name}.json', f'packets-{name}.json', f'enc-pre-{label}.txt',
              f'enc-post-{label}.txt', f'mux-pre-{label}.txt']
-    for phase in (f'encode-{label}', f'decode-{name}', f'metric-{name}'):
+    phases = [f'encode-{label}', f'decode-{name}']
+    if complete:
+        names.extend((f'metric-{name}.json', f'psnr-{name}.txt', f'ssim-{name}.txt'))
+        phases.append(f'metric-{name}')
+    for phase in phases:
         names.extend(f'{phase}.{ext}' for ext in ('log', 'progress', 'command.json'))
     records = {}
     for file in names:
@@ -373,7 +377,7 @@ def benchmark(work):
     check((source['width'], source['height'], pixel, fps, n) == (3840, 2160, 'yuv420p', 60, 3600),
           'Fixed F4-D0 native sample changed')
     src_meta = read_json(work / 'input.json')
-    report = {'stage': 'F4-D1-F1', 'scope': 'video-only first N decoded frames',
+    report = {'stage': 'F4-D1-F2', 'scope': 'video-only first N decoded frames',
               'source': {**src_meta, 'format': {k: source.get(k) for k in (*ATTRS, 'codec_name', 'nb_frames')},
                          'frame_limit': cap, 'actual_frames': n, 'prefix_decode': original,
                          'motion': sample_motion(work, n, PIXELS[pixel])},
@@ -413,8 +417,12 @@ def benchmark(work):
         measured = {'preset': p, 'tune': t, 'crf': c, 'frames': n, 'local_name': name,
                     'file_bytes': out.stat().st_size, 'encode': bench(log), 'decode': decoded,
                     'command': args, **encoding_statistics(work, label, n),
-                    **packet_stats(work, name), **metrics(work, name, n, fps)}
-        summary = {k: v for k, v in measured.items() if k not in ('command', 'local_name')}
+                    **packet_stats(work, name)}
+        # Commit only evidence (never the intermediate MP4) before the long metric phase.
+        publish_case(work, report, measured, config, repo, info['id'], complete=False)
+        measured.update(metrics(work, name, n, fps))
+        summary = {k: v for k, v in measured.items()
+                   if k not in ('command', 'local_name', 'evidence_asset', 'output_identity', 'evidence_status')}
         print('case_summary=' + json.dumps(summary, allow_nan=False), flush=True)
         publish_case(work, report, measured, config, repo, info['id'])
         report['cases'].append(measured)
@@ -520,7 +528,7 @@ def publication_context(report):
     return config, repo, info
 
 
-def publish_case(work, report, row, config, repo, release_id):
+def publish_case(work, report, row, config, repo, release_id, *, complete=True):
     n = report['source']['actual_frames']
     stem = Path(config['source_name']).stem
     run, attempt = report['run_id'], report['attempt']
@@ -531,15 +539,24 @@ def publish_case(work, report, row, config, repo, release_id):
     check(row['local_name'] == local, 'Unexpected local sample name')
     name = output_name(stem, p, t, c, n)
     allowed = expected_names(stem, n)
+    identity = release.local_asset(work / local)
+    check('output_identity' not in row or row['output_identity'] == identity,
+          'Output changed between evidence phases')
+    status = 'complete' if complete else 'encoded_decoded'
+    # Do not include a stale stage Asset ID in the replacement JSON itself.
+    case = {key: value for key, value in row.items()
+            if key not in ('evidence_asset', 'evidence_status')}
+    case['output_identity'] = identity
     evidence = {**{key: value for key, value in report.items() if key != 'cases'},
-                'case': row, 'raw': evidence_files(work, label, local)}
-    print(f'phase_begin=publish-{label}', flush=True)
-    row['output_identity'] = release.local_asset(work / local)
+                'evidence_status': status, 'case': case,
+                'raw': evidence_files(work, label, local, complete=complete)}
+    print(f'phase_begin=publish-{label}-{status}', flush=True)
     evidence_path = work / f'{label}.evidence.json'
     write_json(evidence_path, evidence)
-    row['evidence_asset'] = publish_asset(repo, release_id, evidence_path,
+    record = publish_asset(repo, release_id, evidence_path,
         name.removesuffix('.mp4') + '.evidence.json', allowed, run, attempt)
-    print(f'case_evidence={p}/{t}/{c} verified', flush=True)
+    row.update(output_identity=identity, evidence_status=status, evidence_asset=record)
+    print(f'case_evidence={p}/{t}/{c} status={status} verified', flush=True)
 
 
 def select_winner(rows):
@@ -580,6 +597,7 @@ def publish(work):
     allowed = expected_names(stem, n)
     assets = {a['id']: a for a in all_assets(repo, info['id'])}
     for row in report['cases']:
+        check(row.get('evidence_status') == 'complete', 'Incomplete case evidence; no winner publication')
         name = output_name(stem, row['preset'], row['tune'], row['crf'], n)
         record = row['evidence_asset']
         verify_asset(assets.get(record['id'], {}), record, name.removesuffix('.mp4') + '.evidence.json')

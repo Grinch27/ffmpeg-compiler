@@ -318,8 +318,8 @@ class AnimeTests(unittest.TestCase):
                 first = {'preset': 6, 'tune': 1, 'crf': 30, 'frames': 12, 'local_name': 'p6-t1-crf30.mp4'}
                 (work / first['local_name']).write_bytes(b'encoded')
                 anime.publish_case(work, report, first, config, 'o/r', 9)
-                second = {**first, 'crf': 36, 'local_name': 'p6-t1-crf36.mp4'}
-                second['local_name'] = 'p6-t1-crf36.mp4'
+                second = {'preset': 6, 'tune': 1, 'crf': 36, 'frames': 12,
+                          'local_name': 'p6-t1-crf36.mp4'}
                 (work / second['local_name']).write_bytes(b'encoded')
                 with self.assertRaises(RuntimeError):
                     anime.publish_case(work, report, second, config, 'o/r', 9)
@@ -341,6 +341,120 @@ class AnimeTests(unittest.TestCase):
         self.assertIs(anime.select_winner(rows), rows[0])
         with self.assertRaisesRegex(ValueError, 'Six completed'):
             anime.select_winner(rows[:-1])
+
+
+# F4-D1-F2 focused tests: synthetic bytes, no network or real Release operations.
+class StageEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.label = 'p6-t1-crf30'
+        self.local = self.label + '.mp4'
+        (self.work / self.local).write_bytes(b'synthetic-video')
+        self.config = {'source_name': 'clip.mp4'}
+        self.report = {'source': {'actual_frames': 12}, 'run_id': '123', 'attempt': '1', 'cases': []}
+        self.row = {'preset': 6, 'tune': 1, 'crf': 30, 'frames': 12, 'local_name': self.local}
+
+    def test_stage_raw_excludes_missing_metrics(self):
+        label, name = self.label, self.local
+        names = ['source-probe.json', 'source-motion.txt', 'decode-source.mp4.log',
+                 'decode-source.mp4.progress', 'decode-source.mp4.command.json',
+                 f'probe-{name}.json', f'packets-{name}.json', f'enc-pre-{label}.txt',
+                 f'enc-post-{label}.txt', f'mux-pre-{label}.txt']
+        for phase in (f'encode-{label}', f'decode-{name}'):
+            names.extend(f'{phase}.{ext}' for ext in ('log', 'progress', 'command.json'))
+        for filename in names:
+            (self.work / filename).write_bytes(b'raw\r\n\xff')
+        raw = anime.evidence_files(self.work, label, name, complete=False)
+        self.assertEqual(set(raw), set(names))
+        self.assertEqual(len(raw), 16)
+        self.assertTrue(all(record['content'].encode(record['encoding']) == b'raw\r\n\xff'
+                            for record in raw.values()))
+        with self.assertRaises(FileNotFoundError):
+            anime.evidence_files(self.work, label, name)
+        metrics = [f'metric-{name}.json', f'psnr-{name}.txt', f'ssim-{name}.txt']
+        metrics.extend(f'metric-{name}.{ext}' for ext in ('log', 'progress', 'command.json'))
+        for filename in metrics:
+            (self.work / filename).write_bytes(b'metrics')
+        self.assertEqual(len(anime.evidence_files(self.work, label, name)), 22)
+
+    def test_same_name_stage_then_complete(self):
+        sent = []
+        def upload(repo, release_id, path, name, *args):
+            sent.append((name, anime.read_json(path)))
+            return {'id': len(sent), 'name': name}
+        with patch.object(anime, 'evidence_files', side_effect=lambda *a, complete: {'complete': complete}), \
+             patch.object(anime, 'publish_asset', side_effect=upload):
+            anime.publish_case(self.work, self.report, self.row, self.config, 'o/r', 9, complete=False)
+            self.assertEqual(self.row['evidence_status'], 'encoded_decoded')
+            self.assertNotIn('vmaf', sent[0][1]['case'])
+            self.row['vmaf'] = 95.
+            anime.publish_case(self.work, self.report, self.row, self.config, 'o/r', 9)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0][0], sent[1][0])
+        self.assertTrue(sent[0][0].endswith('.evidence.json'))
+        self.assertEqual([d['evidence_status'] for _, d in sent], ['encoded_decoded', 'complete'])
+        self.assertEqual(sent[0][1]['case']['output_identity'], sent[1][1]['case']['output_identity'])
+        self.assertNotIn('evidence_asset', sent[1][1]['case'])
+        self.assertEqual(self.row['evidence_asset']['id'], 2)
+
+    def test_output_change_prevents_complete_evidence(self):
+        with patch.object(anime, 'evidence_files', return_value={}), \
+             patch.object(anime, 'publish_asset', return_value={'id': 1}) as upload:
+            anime.publish_case(self.work, self.report, self.row, self.config, 'o/r', 9, complete=False)
+            (self.work / self.local).write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'Output changed'):
+                anime.publish_case(self.work, self.report, self.row, self.config, 'o/r', 9)
+            self.assertEqual(upload.call_count, 1)
+            self.assertEqual(self.row['evidence_status'], 'encoded_decoded')
+
+    def test_partial_cases_cannot_publish_winner(self):
+        self.report['cases'] = [{'preset': p, 'tune': t, 'crf': c, 'evidence_status': 'encoded_decoded'}
+                                for p, t, c in anime.CASES]
+        anime.write_json(self.work / 'report.json', self.report)
+        with patch.object(anime, 'publication_context', return_value=(self.config, 'o/r', {'id': 9})), \
+             patch.object(anime, 'all_assets', return_value=[]), \
+             patch.object(anime, 'publish_asset') as upload:
+            with self.assertRaisesRegex(ValueError, 'Incomplete case evidence'):
+                anime.publish(self.work)
+            upload.assert_not_called()
+
+    def test_benchmark_saves_stage_before_metric_error(self):
+        source = {'width': 3840, 'height': 2160, 'pix_fmt': 'yuv420p', 'r_frame_rate': '60',
+                  'field_order': 'progressive', 'codec_name': 'h264'}
+        out = {**source, 'codec_name': 'av1'}
+        anime.write_json(self.work / 'input.json', {'name': 'clip.mp4'})
+        (self.work / 'build-info.txt').write_text('synthetic build')
+        timings = {'seconds': 1., 'rss_kib': 1, 'frames': 3600, 'key_frames': 1}
+        order = []
+        def encode(*args):
+            return ('preset / tune / pred struct : 6 / PSNR / random access\n'
+                    'BRC mode / rate factor : CRF / 30.0 \n')
+        def upload(repo, release_id, path, name, *args):
+            order.append(('upload', name, anime.read_json(path)['evidence_status']))
+            return {'id': 1, 'name': name}
+        def fail_metric(*args):
+            order.append(('metric',))
+            raise RuntimeError('simulated evaluation interruption')
+        env = {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '1', 'FFMPEG_PREFIX': str(self.work)}
+        with patch.dict(os.environ, env, clear=True), \
+             patch.object(anime, 'probe', side_effect=[source, out]), \
+             patch.object(anime, 'decode', return_value=timings), \
+             patch.object(anime, 'sample_motion', return_value={}), \
+             patch.object(anime.subprocess, 'check_output', return_value=b'{}'), \
+             patch.object(anime, 'publication_context', return_value=(self.config, 'o/r', {'id': 9})), \
+             patch.object(anime, 'run_ffmpeg', side_effect=encode), \
+             patch.object(anime, 'bench', return_value=timings), \
+             patch.object(anime, 'encoding_statistics', return_value={}), \
+             patch.object(anime, 'packet_stats', return_value={'packet_bytes': 10}), \
+             patch.object(anime, 'evidence_files', return_value={}), \
+             patch.object(anime, 'publish_asset', side_effect=upload), \
+             patch.object(anime, 'metrics', side_effect=fail_metric):
+            with self.assertRaisesRegex(RuntimeError, 'evaluation interruption'):
+                anime.benchmark(self.work)
+        self.assertEqual(order, [('upload', 'clip[av1-svt-p6-t1-crf30-first3600].evidence.json', 'encoded_decoded'), ('metric',)])
+        self.assertFalse((self.work / 'report.json').exists())
 
 
 if __name__ == '__main__':
