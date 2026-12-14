@@ -1,0 +1,196 @@
+# Requirements: old/new result naming compatibility and scoped private release uploads.
+# Unknowns: real GitHub normalization and actual source format; mocks do not establish remote success.
+# Risks: never overwrite/delete historical assets; credentials excluded from encoding processes.
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from fractions import Fraction
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import anime_benchmark as anime
+import release_av1 as release
+
+
+def asset(name, content=b'video', identity=1, label=None):
+    return {'name': name, 'label': label, 'id': identity, 'size': len(content), 'state': 'uploaded',
+            'digest': 'sha256:' + hashlib.sha256(content).hexdigest()}
+
+
+class AnimeTests(unittest.TestCase):
+    def test_legacy_bracket_and_normalized_label_selection(self):
+        a, b = asset('clip.mp4.part001', identity=1), asset('clip.mp4.part002', identity=2)
+        generated = 'clip[av1-svt-p6-t1-crf30-first1200].mp4'
+        entries = [b, asset('av1-result-old.mp4'), asset(generated),
+                   asset(generated + '.part001'), asset('clip.av1-svt-p6-t1-crf30-first1200.mp4', label=generated), a]
+        self.assertEqual(release.source_assets(entries), ([a, b], True))
+        self.assertEqual(release.source_assets(entries + [asset('another.mp4')], source_name='clip.mp4'), ([a, b], True))
+        with self.assertRaises(ValueError):
+            release.source_assets(entries + [asset('another.mp4')])
+        with self.assertRaises(ValueError):
+            release.source_assets([b], source_name='clip.mp4')
+
+    def test_naming_scope_and_collision(self):
+        name = anime.output_name('clip', 6, 1, 30, 1200)
+        self.assertEqual(name, 'clip[av1-svt-p6-t1-crf30-first1200].mp4')
+        self.assertEqual(anime.output_name('clip', 6, 1, 30, None), 'clip[av1-svt-p6-t1-crf30-full].mp4')
+        base = name.removesuffix('].mp4')
+        self.assertEqual(anime.unique_name(base, '.mp4', set(), '123', '2'), name)
+        new = anime.unique_name(base, '.mp4', {name}, '123', '2')
+        self.assertEqual(new, 'clip[av1-svt-p6-t1-crf30-first1200-r123-a2].mp4')
+        with self.assertRaises(ValueError):
+            anime.unique_name(base, '.mp4', {name, new}, '123', '2')
+
+    def test_source_config_and_credential_isolation(self):
+        env = {'GH_TOKEN': 'read', 'GH_RELEASE_WRITE_TOKEN': 'write',
+               'GITHUB_TOKEN': 'builtin', 'READ_TOKEN': 'read2', 'WRITE_TOKEN': 'write2', 'PATH': '/bin',
+               'GITHUB_SHA': 'b' * 40, 'GITHUB_EVENT_NAME': 'push', 'GITHUB_RUN_ATTEMPT': '1',
+               'GITHUB_EVENT_PATH': '/tmp/push.json'}
+        event = {'before': anime.APPROVED_BEFORE, 'after': env['GITHUB_SHA'], 'ref': 'refs/heads/main'}
+        with patch.dict(os.environ, env, clear=True), patch.object(anime, 'read_json', return_value=event):
+            self.assertEqual(anime.child_env(), {k: env[k] for k in
+                             ('PATH', 'GITHUB_SHA', 'GITHUB_EVENT_NAME', 'GITHUB_RUN_ATTEMPT', 'GITHUB_EVENT_PATH')})
+            config, repo, tag = anime.source_config()
+            self.assertEqual(config, anime.SOURCE)
+            self.assertEqual((repo, tag), release.release_target(anime.SOURCE['release_url']))
+        for wrong in ({'before': 'a' * 40}, {'after': 'c' * 40}, {'ref': 'refs/heads/other'}):
+            with patch.dict(os.environ, env, clear=True), patch.object(anime, 'read_json', return_value={**event, **wrong}):
+                with self.assertRaisesRegex(ValueError, 'not authorized'):
+                    anime.source_config()
+        for wrong in ({'GITHUB_RUN_ATTEMPT': '2'}, {'GITHUB_EVENT_NAME': 'workflow_dispatch'}):
+            with patch.dict(os.environ, {**env, **wrong}, clear=True):
+                with self.assertRaisesRegex(ValueError, 'not authorized'):
+                    anime.source_config()
+
+    def test_source_resolution_fixed_parts_and_private_scope(self):
+        parts = [asset(f'clip.mp4.part{i:03}', bytes([i]), i) for i in range(1, 5)]
+        config = {'source_name': 'clip.mp4', 'source_size': 4, 'release_id': 9,
+                  'part_sha256': [release.digest(p) for p in parts]}
+        def api(endpoint):
+            if endpoint == 'repos/o/r':
+                return {'visibility': 'private'}
+            if '/tags/' in endpoint:
+                return {'id': 9, 'immutable': False, 'draft': False}
+            return [*reversed(parts), asset('clip[av1-svt-p6-t1-crf30-first12].mp4')]
+        with patch.dict(os.environ, {'GH_TOKEN': 'read'}, clear=True), patch.object(release, 'api', side_effect=api):
+            self.assertEqual(anime.resolve_source(config, 'o/r', 'v1')[2], parts)
+            with self.assertRaisesRegex(ValueError, 'metadata changed'):
+                anime.resolve_source({**config, 'part_sha256': ['a' * 64] * 4}, 'o/r', 'v1')
+            with self.assertRaisesRegex(ValueError, 'size'):
+                anime.resolve_source({**config, 'source_size': 5}, 'o/r', 'v1')
+        with patch.dict(os.environ, {'GH_TOKEN': 'read'}, clear=True), patch.object(release, 'api', return_value={'visibility': 'public'}):
+            with self.assertRaisesRegex(ValueError, 'not private'):
+                anime.resolve_source(config, 'o/r', 'v1')
+
+    def test_timestamp_preservation(self):
+        log = 'config in time_base: 1/30000, frame_rate: 30000/1001\n' + '\n'.join(
+            f'n: {i} pts: {i*1001} pts_time:{i/29.97} pos:0 fmt:yuv420p10le i:P iskey:{int(i==0)}'
+            for i in range(5))
+        self.assertEqual(anime.cadence(log, 5, Fraction(30000, 1001)), {'time_base': '1/30000', 'key_frames': 1})
+        with self.assertRaisesRegex(ValueError, 'cadence'):
+            anime.cadence(log.replace('pts: 2002', 'pts: 2004'), 5, Fraction(30000, 1001))
+        with self.assertRaisesRegex(ValueError, 'Nonprogressive'):
+            anime.cadence(log.replace('i:P', 'i:T'), 5, Fraction(30000, 1001))
+
+    def test_format_preservation(self):
+        s = {'width': 1280, 'height': 720, 'pix_fmt': 'yuv420p10le', 'r_frame_rate': '30000/1001',
+             'sample_aspect_ratio': '1:1', 'color_range': 'tv'}
+        o = {**s, 'codec_name': 'av1'}
+        anime.compare_format(s, o)
+        for k, v in [('width', 640), ('pix_fmt', 'yuv420p'), ('r_frame_rate', '30/1'), ('color_range', 'pc')]:
+            with self.subTest(key=k), self.assertRaises(ValueError):
+                anime.compare_format(s, {**o, k: v})
+
+    def test_exact_upload_name_label_and_patch_only_new_asset(self):
+        name = 'clip[av1-svt-p6-t1-crf30-first12].mp4'
+        original = asset('clip.mp4.part001', b'original', 1)
+        uploaded = asset(name, b'encoded', 99, name)
+        normalized = {**uploaded, 'name': 'clip.av1-svt-p6-t1-crf30-first12.mp4'}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GH_RELEASE_WRITE_TOKEN': 'write'}, clear=True):
+            path = Path(tmp) / 'local.mp4'
+            path.write_bytes(b'encoded')
+            for initial in [uploaded, normalized]:
+                with self.subTest(initial=initial['name']), patch.object(anime.http.client, 'HTTPSConnection') as http, \
+                     patch.object(release, 'api', return_value=uploaded) as read, patch.object(release, 'gh') as write:
+                    response = http.return_value.getresponse.return_value
+                    response.status = 201
+                    response.read.return_value = json.dumps(initial).encode()
+                    result = anime.exact_upload('o/r', 9, path, name)
+                    self.assertEqual(result['name'], name)
+                    self.assertEqual(result['label'], name)
+                    self.assertEqual(result['digest'], uploaded['digest'])
+                    read.assert_called_once_with('repos/o/r/releases/assets/99')
+                    request = http.return_value.request.call_args
+                    self.assertIn('name=clip%5Bav1-', request.args[1])
+                    self.assertIn('label=clip%5Bav1-', request.args[1])
+                    self.assertNotIn('write', request.args[1])
+                    if initial == normalized:
+                        self.assertEqual(write.call_args.args[4:6], ('PATCH', 'repos/o/r/releases/assets/99'))
+                        self.assertTrue(write.call_args.kwargs['write'])
+                    else:
+                        write.assert_not_called()
+                    self.assertEqual(original['name'], 'clip.mp4.part001')
+
+    def test_upload_stops_on_mismatch_and_conflict(self):
+        name = 'clip[av1-svt-p6-t1-crf30-first12].mp4'
+        uploaded = asset(name, b'encoded', 99, name)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GH_RELEASE_WRITE_TOKEN': 'write'}, clear=True), \
+             patch.object(anime.http.client, 'HTTPSConnection') as http, patch.object(release, 'api') as read, \
+             patch.object(release, 'gh') as write:
+            path = Path(tmp) / 'sample.mp4'
+            path.write_bytes(b'encoded')
+            response = http.return_value.getresponse.return_value
+            response.status = 422
+            response.read.return_value = b'{}'
+            with self.assertRaisesRegex(ValueError, 'no overwrite'):
+                anime.exact_upload('o/r', 9, path, name)
+            read.assert_not_called()
+            write.assert_not_called()
+            response.status = 201
+            response.read.return_value = json.dumps({**uploaded, 'digest': 'sha256:' + 'a'*64}).encode()
+            with self.assertRaisesRegex(ValueError, 'size/digest'):
+                anime.exact_upload('o/r', 9, path, name)
+            response.read.return_value = json.dumps(uploaded).encode()
+            read.return_value = {**uploaded, 'label': 'wrong'}
+            with self.assertRaisesRegex(ValueError, 'Exact bracket'):
+                anime.exact_upload('o/r', 9, path, name)
+            write.assert_not_called()
+
+    def test_six_samples_two_reports_and_no_log_upload(self):
+        config = {'source_name': 'clip.mp4', 'source_size': 20, 'release_id': 9}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            rows = []
+            for p, t, c in anime.CASES:
+                local = f'p{p}-t{t}-crf{c}.mp4'
+                (work / local).write_bytes(b'encoded')
+                rows.append({'preset': p, 'tune': t, 'crf': c, 'local_name': local, 'packet_bytes': 7,
+                             'vmaf': 95., 'psnr_yuv_average': ['45'] * 4, 'ssim': .99, 'encode': {'seconds': 1.}})
+            anime.write_json(work / 'report.json', {'source': {'release_id': 9, 'name': 'clip.mp4', 'bytes': 20,
+                'sha256': 'source-digest', 'actual_frames': 12}, 'run_id': '123', 'attempt': '1', 'cases': rows})
+            (work / 'private.log').write_text('private details')
+            seen = []
+            def send(repo, release_id, path, name):
+                self.assertEqual((repo, release_id), ('o/r', 9))
+                self.assertTrue(path.is_file())
+                seen.append(name)
+                return {'id': 100 + len(seen), 'name': name, 'label': name}
+            with patch.object(anime, 'source_config', return_value=(config, 'o/r', 'v1')), \
+                 patch.object(anime, 'resolve_source', return_value=({'id': 9}, [], [])), \
+                 patch.object(anime, 'check_write_read'), patch.object(release, 'original_digest', return_value='source-digest'), \
+                 patch.object(anime, 'exact_upload', side_effect=send), patch('sys.stdout', new=io.StringIO()):
+                anime.publish(work)
+            self.assertEqual(len(seen), 8)
+            self.assertEqual(sum(n.endswith('.mp4') for n in seen), 6)
+            self.assertEqual(sum(n.endswith('.report.json') or n.endswith('.report.md') for n in seen), 2)
+            self.assertNotIn('private.log', seen)
+            self.assertEqual(anime.read_json(work / 'report.json')['status'], 'complete')
+
+
+if __name__ == '__main__':
+    unittest.main()

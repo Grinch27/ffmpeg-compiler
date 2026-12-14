@@ -19,6 +19,7 @@ name: "(ffmpeg-image)test"
         description: Native build optimization experiment
         type: choice
         options:
+          - anime
           - svt-equal-quality
           - svt-parameters
           - representative-retry
@@ -50,7 +51,7 @@ defaults:
 
 env:
   ROUTE: ${{ inputs.route || 'native' }}
-  OPTIMIZATION: ${{ inputs.optimization || 'svt-equal-quality' }}
+  OPTIMIZATION: ${{ inputs.optimization || 'anime' }}
   BASE_IMAGE: ubuntu:devel
   FFMPEG_IMAGE: local/ffmpeg:master
   TZ: Etc/UTC
@@ -74,7 +75,7 @@ jobs:
     needs: runner-image
     if: github.repository == 'Grinch27/ffmpeg-compiler' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
-    timeout-minutes: 150
+    timeout-minutes: ${{ inputs.route != 'container' && (inputs.optimization == 'anime' || github.event_name == 'push') && 210 || 150 }}
     steps:
       - name: Checkout source
         uses: actions/checkout@main
@@ -102,6 +103,21 @@ jobs:
             docker version
             docker buildx version
           fi
+
+      - name: F4-D naming and source scope tests
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
+        run: |
+          python3 -m unittest discover -s tests -p 'test_anime_benchmark.py'
+          python3 -m unittest discover -s tests -p 'test_release_av1.py'
+
+      - name: F4-D private source credential preflight
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ secrets.READONLY }}
+          GH_RELEASE_WRITE_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          python3 scripts/anime_benchmark.py preflight --work "$RUNNER_TEMP/ffmpeg-anime"
 
       - name: Install native build dependencies
         if: env.ROUTE == 'native'
@@ -175,6 +191,29 @@ jobs:
             docker run --rm --network none "$FFMPEG_IMAGE" ffmpeg -hide_banner -filters
             docker run --rm --network none "$FFMPEG_IMAGE" cat /opt/ffmpeg/build-info.txt
           fi
+
+      - name: F4-D0 reconstruct private source
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ secrets.READONLY }}
+        run: |
+          python3 scripts/anime_benchmark.py prepare --work "$RUNNER_TEMP/ffmpeg-anime"
+
+      - name: F4-D0/D1 native anime benchmark
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
+        timeout-minutes: 120
+        run: |
+          python3 scripts/anime_benchmark.py benchmark --work "$RUNNER_TEMP/ffmpeg-anime"
+
+      - name: F4-D1 publish verified private samples
+        if: env.ROUTE == 'native' && env.OPTIMIZATION == 'anime'
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ secrets.READONLY }}
+          GH_RELEASE_WRITE_TOKEN: ${{ secrets.WRITEONLY }}
+        run: |
+          python3 scripts/anime_benchmark.py publish --work "$RUNNER_TEMP/ffmpeg-anime"
 
       - name: F4-B1 and F4-B3 representative source rate-distortion
         if: env.ROUTE == 'native' && (env.OPTIMIZATION == 'representative' || env.OPTIMIZATION == 'representative-retry' || env.OPTIMIZATION == 'svt-parameters' || env.OPTIMIZATION == 'svt-equal-quality')
@@ -462,7 +501,7 @@ jobs:
           done
 
       - name: Generate synthetic references
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality' && env.OPTIMIZATION != 'anime')
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ffmpeg-test"
@@ -489,7 +528,7 @@ jobs:
           done
 
       - name: Test SVT-AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality' && env.OPTIMIZATION != 'anime')
         env:
           ENCODER: libsvtav1
           EXPECTED_CODEC: av1
@@ -582,14 +621,14 @@ jobs:
           done
 
       - name: Test libaom AV1
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality' && env.OPTIMIZATION != 'anime')
         env:
           ENCODER: libaom-av1
           EXPECTED_CODEC: av1
         run: *encode_test
 
       - name: Test x265 HEVC
-        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality')
+        if: env.ROUTE != 'native' || (env.OPTIMIZATION != 'simd' && env.OPTIMIZATION != 'avm' && env.OPTIMIZATION != 'rd' && env.OPTIMIZATION != 'calibrate' && env.OPTIMIZATION != 'representative' && env.OPTIMIZATION != 'representative-retry' && env.OPTIMIZATION != 'svt-parameters' && env.OPTIMIZATION != 'svt-equal-quality' && env.OPTIMIZATION != 'anime')
         env:
           ENCODER: libx265
           EXPECTED_CODEC: hevc

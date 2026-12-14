@@ -74,7 +74,7 @@ def digest(asset):
     return value.removeprefix('sha256:')
 
 
-def source_assets(assets):
+def source_assets(assets, source_name=None):
     groups = {}
     for asset in assets:
         name = asset['name']
@@ -82,8 +82,20 @@ def source_assets(assets):
             continue
         part = re.fullmatch(r'(.+)\.part(\d+)', name)
         base, number = (part[1], int(part[2])) if part else (name, 0)
-        if Path(base).suffix.lower() in EXTENSIONS:
-            groups.setdefault(base, []).append((number, asset))
+        if Path(base).suffix.lower() not in EXTENSIONS:
+            continue
+        # Explicit source identity takes precedence. Existing and bracketed
+        # result names are never inferred as a second source video.
+        if source_name is not None and base != source_name:
+            continue
+        label = asset.get('label') or ''
+        label_base = re.sub(r'\.part\d+$', '', label)
+        result_pattern = (r'.+\[av1-svt-p\d+(?:-t\d+)?-crf\d+(?:\.\d+)?'
+                          r'(?:-[A-Za-z0-9_.]+)*-(?:first\d+|full)(?:-r\d+-a\d+)?\]')
+        if (re.fullmatch(result_pattern, Path(base).stem)
+                or re.fullmatch(result_pattern, Path(label_base).stem)):
+            continue
+        groups.setdefault(base, []).append((number, asset))
     if len(groups) != 1:
         raise ValueError('Release must contain exactly one source video or one set of byte-split video parts')
     numbered = sorted(next(iter(groups.values())), key=lambda item: item[0])
