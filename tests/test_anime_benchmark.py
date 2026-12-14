@@ -1,6 +1,6 @@
 # Requirements: old/new result naming compatibility and scoped private release uploads.
 # Unknowns: real GitHub normalization and actual source format; mocks do not establish remote success.
-# Risks: never overwrite/delete historical assets; credentials excluded from encoding processes.
+# Risks: only replace scoped derivatives, never original/history; no real remote requests in these tests.
 import hashlib
 import io
 import json
@@ -39,12 +39,12 @@ class AnimeTests(unittest.TestCase):
         name = anime.output_name('clip', 6, 1, 30, 1200)
         self.assertEqual(name, 'clip[av1-svt-p6-t1-crf30-first1200].mp4')
         self.assertEqual(anime.output_name('clip', 6, 1, 30, None), 'clip[av1-svt-p6-t1-crf30-full].mp4')
-        base = name.removesuffix('].mp4')
-        self.assertEqual(anime.unique_name(base, '.mp4', set(), '123', '2'), name)
-        new = anime.unique_name(base, '.mp4', {name}, '123', '2')
-        self.assertEqual(new, 'clip[av1-svt-p6-t1-crf30-first1200-r123-a2].mp4')
-        with self.assertRaises(ValueError):
-            anime.unique_name(base, '.mp4', {name, new}, '123', '2')
+        allowed = anime.expected_names('clip', 1200)
+        self.assertEqual(len(allowed), 14)
+        self.assertIn(name, allowed)
+        self.assertIn(name.removesuffix('.mp4') + '.evidence.json', allowed)
+        self.assertNotIn('clip.mp4.part001', allowed)
+        self.assertNotIn('av1-result-old.mp4', allowed)
 
     def test_source_config_and_credential_isolation(self):
         env = {'GH_TOKEN': 'read', 'GH_RELEASE_WRITE_TOKEN': 'write',
@@ -161,35 +161,186 @@ class AnimeTests(unittest.TestCase):
                 anime.exact_upload('o/r', 9, path, name)
             write.assert_not_called()
 
-    def test_six_samples_two_reports_and_no_log_upload(self):
+    def test_scoped_replace_and_identical_reuse(self):
+        name = anime.output_name('clip', 6, 1, 30, 12)
+        allowed = anime.expected_names('clip', 12)
+        old = asset(name, b'old', 99, name)
+        staged = 'av1-result-stage-123-1-99.mp4'
+        new = asset(staged, b'new', 100, staged)
+        final = {**new, 'name': name, 'label': name}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'new.mp4'
+            path.write_bytes(b'new')
+            with patch.object(anime, 'all_assets', return_value=[old]), \
+                 patch.object(anime, 'exact_upload', return_value=new) as upload, \
+                 patch.object(release, 'api', side_effect=[old, new, final]), patch.object(release, 'gh') as write:
+                self.assertEqual(anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')['id'], 100)
+                upload.assert_called_once_with('o/r', 9, path, staged)
+                self.assertEqual([call.args[4:6] for call in write.call_args_list],
+                                 [('DELETE', 'repos/o/r/releases/assets/99'), ('PATCH', 'repos/o/r/releases/assets/100')])
+                self.assertTrue(all(call.kwargs['write'] for call in write.call_args_list))
+            with patch.object(anime, 'all_assets', return_value=[final]), \
+                 patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
+                self.assertEqual(anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')['id'], 100)
+                upload.assert_not_called()
+                write.assert_not_called()
+
+    def test_replacement_protects_history_and_failed_upload(self):
+        name = anime.output_name('clip', 6, 1, 30, 12)
+        allowed = anime.expected_names('clip', 12)
+        old = asset(name, b'old', 99, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'new.mp4'
+            path.write_bytes(b'new')
+            for item in ({**old, 'id': next(iter(anime.PROTECTED_ASSET_IDS))}, {**old, 'name': name.upper()},
+                         {**old, 'label': 'other'}):
+                with self.subTest(item=item), patch.object(anime, 'all_assets', return_value=[item]), \
+                     patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
+                    with self.assertRaisesRegex(ValueError, 'Protected or ambiguous'):
+                        anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')
+                    upload.assert_not_called()
+                    write.assert_not_called()
+            with patch.object(anime, 'all_assets', return_value=[old]), \
+                 patch.object(anime, 'exact_upload', side_effect=RuntimeError('mock failure')), patch.object(release, 'gh') as write:
+                with self.assertRaises(RuntimeError):
+                    anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')
+                write.assert_not_called()
+            with patch.object(anime, 'all_assets') as listing, patch.object(release, 'gh') as write:
+                with self.assertRaisesRegex(ValueError, 'Unauthorized'):
+                    anime.publish_asset('o/r', 9, path, 'clip.mp4.part001', allowed, '123', '1')
+                listing.assert_not_called()
+                write.assert_not_called()
+
+    def test_replacement_aborts_on_changed_old_and_retains_staging_on_rename_error(self):
+        name = anime.output_name('clip', 6, 1, 30, 12)
+        allowed = anime.expected_names('clip', 12)
+        old = asset(name, b'old', 99, name)
+        staged = 'av1-result-stage-123-1-99.mp4'
+        new = asset(staged, b'new', 100, staged)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'new.mp4'
+            path.write_bytes(b'new')
+            with patch.object(anime, 'all_assets', return_value=[old]), \
+                 patch.object(anime, 'exact_upload', return_value=new), \
+                 patch.object(release, 'api', return_value={**old, 'size': 99}), patch.object(release, 'gh') as write:
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')
+                write.assert_not_called()
+            with patch.object(anime, 'all_assets', return_value=[old]), \
+                 patch.object(anime, 'exact_upload', return_value=new), \
+                 patch.object(release, 'api', side_effect=[old, new]), \
+                 patch.object(release, 'gh', side_effect=[b'', RuntimeError('mock rename failure')]) as write:
+                with self.assertRaisesRegex(ValueError, 'staging asset retained'):
+                    anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')
+                self.assertEqual([call.args[4:6] for call in write.call_args_list],
+                                 [('DELETE', 'repos/o/r/releases/assets/99'), ('PATCH', 'repos/o/r/releases/assets/100')])
+
+    def test_raw_evidence_roundtrip_and_integrity(self):
+        label = 'p6-t1-crf30'
+        name = label + '.mp4'
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            files = ['source-probe.json', 'source-motion.txt', 'decode-source.mp4.log',
+                     'decode-source.mp4.progress', 'decode-source.mp4.command.json',
+                     f'probe-{name}.json', f'packets-{name}.json', f'metric-{name}.json',
+                     f'psnr-{name}.txt', f'ssim-{name}.txt', f'enc-pre-{label}.txt',
+                     f'enc-post-{label}.txt', f'mux-pre-{label}.txt']
+            for phase in (f'encode-{label}', f'decode-{name}', f'metric-{name}'):
+                files.extend(f'{phase}.{ext}' for ext in ('log', 'progress', 'command.json'))
+            for index, file in enumerate(files):
+                (work / file).write_bytes(b'raw\r\n\xff' if index == 0 else b'raw\r\n')
+            raw = anime.evidence_files(work, label, name)
+            self.assertEqual(set(raw), set(files))
+            for file, record in raw.items():
+                payload = record['content'].encode(record['encoding'])
+                self.assertEqual(payload, (work / file).read_bytes())
+                self.assertEqual(record['bytes'], len(payload))
+                self.assertEqual(record['sha256'], hashlib.sha256(payload).hexdigest())
+
+    def test_six_evidence_one_selected_sample_two_reports(self):
         config = {'source_name': 'clip.mp4', 'source_size': 20, 'release_id': 9}
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            rows = []
-            for p, t, c in anime.CASES:
-                local = f'p{p}-t{t}-crf{c}.mp4'
-                (work / local).write_bytes(b'encoded')
-                rows.append({'preset': p, 'tune': t, 'crf': c, 'local_name': local, 'packet_bytes': 7,
-                             'vmaf': 95., 'psnr_yuv_average': ['45'] * 4, 'ssim': .99, 'encode': {'seconds': 1.}})
-            anime.write_json(work / 'report.json', {'source': {'release_id': 9, 'name': 'clip.mp4', 'bytes': 20,
-                'sha256': 'source-digest', 'actual_frames': 12}, 'run_id': '123', 'attempt': '1', 'cases': rows})
-            (work / 'private.log').write_text('private details')
+            report = {'source': {'release_id': 9, 'name': 'clip.mp4', 'bytes': 20,
+                      'sha256': 'source-digest', 'actual_frames': 12}, 'run_id': '123', 'attempt': '1', 'cases': []}
             seen = []
             def send(repo, release_id, path, name):
                 self.assertEqual((repo, release_id), ('o/r', 9))
                 self.assertTrue(path.is_file())
-                seen.append(name)
-                return {'id': 100 + len(seen), 'name': name, 'label': name}
+                item = asset(name, path.read_bytes(), 100 + len(seen), name)
+                if name.endswith('.evidence.json'):
+                    evidence = anime.read_json(path)
+                    self.assertEqual(evidence['raw'], {'private.log': 'raw'})
+                    self.assertNotIn('asset', evidence['case'])
+                    self.assertEqual(evidence['case']['output_identity']['digest'], asset('x', b'encoded')['digest'])
+                seen.append(item)
+                return {key: item[key] for key in ('id', 'name', 'label', 'size', 'digest')}
             with patch.object(anime, 'source_config', return_value=(config, 'o/r', 'v1')), \
                  patch.object(anime, 'resolve_source', return_value=({'id': 9}, [], [])), \
                  patch.object(anime, 'check_write_read'), patch.object(release, 'original_digest', return_value='source-digest'), \
-                 patch.object(anime, 'exact_upload', side_effect=send), patch('sys.stdout', new=io.StringIO()):
+                 patch.object(anime, 'all_assets', side_effect=lambda *_: list(seen)), \
+                 patch.object(anime, 'exact_upload', side_effect=send), \
+                 patch.object(anime, 'evidence_files', return_value={'private.log': 'raw'}), \
+                 patch('sys.stdout', new=io.StringIO()):
+                for p, t, c in anime.CASES:
+                    local = f'p{p}-t{t}-crf{c}.mp4'
+                    (work / local).write_bytes(b'encoded')
+                    row = {'preset': p, 'tune': t, 'crf': c, 'local_name': local, 'frames': 12,
+                           'packet_bytes': 7 if c == 36 and t == 1 else 9, 'vmaf': 95., 'vmaf_p5': 94., 'psnr_yuv_average': ['45'] * 4,
+                           'ssim': .99, 'encode': {'seconds': 1.}}
+                    anime.publish_case(work, report, row, config, 'o/r', 9)
+                    report['cases'].append(row)
+                self.assertEqual(len(seen), 6)
+                anime.write_json(work / 'report.json', report)
                 anime.publish(work)
-            self.assertEqual(len(seen), 8)
-            self.assertEqual(sum(n.endswith('.mp4') for n in seen), 6)
-            self.assertEqual(sum(n.endswith('.report.json') or n.endswith('.report.md') for n in seen), 2)
-            self.assertNotIn('private.log', seen)
+            self.assertEqual(len(seen), 9)
+            names = [item['name'] for item in seen]
+            self.assertEqual(sum(n.endswith('.mp4') for n in names), 1)
+            self.assertIn('clip[av1-svt-p6-t1-crf36-first12].mp4', names)
+            self.assertEqual(sum(n.endswith('.evidence.json') for n in names), 6)
+            self.assertEqual(sum(n.endswith('.report.json') or n.endswith('.report.md') for n in names), 2)
+            self.assertNotIn('private.log', names)
             self.assertEqual(anime.read_json(work / 'report.json')['status'], 'complete')
+
+    def test_per_case_upload_failure_preserves_prior_case(self):
+        config = {'source_name': 'clip.mp4'}
+        report = {'source': {'actual_frames': 12}, 'run_id': '123', 'attempt': '1', 'cases': []}
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            names = []
+            def send(repo, release_id, path, name, *args):
+                if 'crf36' in name:
+                    raise RuntimeError('mock interrupted upload')
+                names.append(name)
+                return {'name': name}
+            with patch.object(anime, 'publish_asset', side_effect=send), \
+                 patch.object(anime, 'evidence_files', return_value={'data': 'raw'}), patch('sys.stdout', new=io.StringIO()):
+                first = {'preset': 6, 'tune': 1, 'crf': 30, 'frames': 12, 'local_name': 'p6-t1-crf30.mp4'}
+                (work / first['local_name']).write_bytes(b'encoded')
+                anime.publish_case(work, report, first, config, 'o/r', 9)
+                second = {**first, 'crf': 36, 'local_name': 'p6-t1-crf36.mp4'}
+                second['local_name'] = 'p6-t1-crf36.mp4'
+                (work / second['local_name']).write_bytes(b'encoded')
+                with self.assertRaises(RuntimeError):
+                    anime.publish_case(work, report, second, config, 'o/r', 9)
+                self.assertEqual(len(names), 1)
+                self.assertIn('evidence_asset', first)
+
+    def test_winner_quality_floor_and_complete_matrix(self):
+        rows = [{'preset': p, 'tune': t, 'crf': c, 'packet_bytes': 100 - i,
+                 'vmaf': 95., 'vmaf_p5': 94., 'psnr_yuv_average': ['45'] * 4,
+                 'ssim': .99, 'encode': {'seconds': 1.}}
+                for i, (p, t, c) in enumerate(anime.CASES)]
+        rows[2]['vmaf'] = 94.
+        rows[3]['vmaf_p5'] = 93.
+        rows[4]['psnr_yuv_average'][3] = '44'
+        rows[5]['ssim'] = .98
+        self.assertIs(anime.select_winner(rows), rows[1])
+        self.assertEqual([r['winner_eligible'] for r in rows], [True, True, False, False, False, False])
+        rows[1]['vmaf_p5'] = 93.
+        self.assertIs(anime.select_winner(rows), rows[0])
+        with self.assertRaisesRegex(ValueError, 'Six completed'):
+            anime.select_winner(rows[:-1])
 
 
 if __name__ == '__main__':

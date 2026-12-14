@@ -3,7 +3,10 @@
 # Unknowns: source cadence/format, free disk, server preservation of brackets, PAT validity.
 # Follow-up: CAMBI, GOP and SCM experiments; no full-film encoding in this stage.
 # Optimization: one reconstructed source, bounded prefix decode, no lossless reference copy.
-# Risks/verification: private files/logs stay on Runner; exact asset name/label/digest, no overwrite.
+# Risks/verification: scoped same-name replacement; stage before deleting old derived asset.
+# Pending: real GitHub bracket preservation and 4K60 execution; never overwrite source/history.
+# Publish all case evidence, but only the final quality-constrained smallest video.
+# Follow-up: native 4K VMAF, XPSNR and CAMBI capability research; retain current model.
 """F4-D0/D1 private sample benchmark; separate credential-bearing phases."""
 
 import argparse
@@ -11,6 +14,7 @@ from fractions import Fraction
 import hashlib
 import http.client
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -19,6 +23,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import time
 from urllib.parse import quote, urlencode
 
 import release_av1 as release
@@ -61,7 +66,11 @@ SOURCE = {
         '405894f98f59a895c41497db6d6ce264d6daa6ac4ed5f9e06418094a09b7121a',
     ],
 }
-APPROVED_BEFORE = '73ddd8c7cdad8cea096ee30b153123f0fe8899b1'
+APPROVED_BEFORE = '9647e32fb2875ca995a3fc8fdea5483456c49ec5'
+# Immutable protection of the 17 pre-experiment assets, even if later renamed.
+PROTECTED_ASSET_IDS = frozenset({672545382, 672545327, 678667447, 678667374,
+    678564721, 678564407, 678564891, 678564546, 678564655, 671802815,
+    671818049, 671831119, 671847738, 671791429, 671791863, 671792070, 671791663})
 
 
 def source_config():
@@ -144,14 +153,47 @@ def probe(path):
 
 
 def run_ffmpeg(work, label, args):
-    # Native logs can contain filenames, paths and metadata. Never send them to public stdout.
-    with (work / f'{label}.log').open('w+b') as log:
-        result = subprocess.run(['ffmpeg', '-hide_banner', '-nostdin', '-xerror', '-benchmark', *args],
-                                cwd=work, env=child_env(), stdout=log, stderr=subprocess.STDOUT,
-                                check=False)
-        check(result.returncode == 0, f'FFmpeg {label.split("-")[0]} failed')
-        log.seek(0)
-        return log.read().decode('utf-8', errors='replace')
+    """Retain native stderr and full progress; only numeric progress is public."""
+    args = list(args)
+    progress_path = work / f'{label}.progress'
+    if '-progress' in args:
+        index = args.index('-progress')
+        progress_path = work / args[index + 1]
+        del args[index:index + 2]
+    if '-nostats' not in args:
+        args.insert(0, '-nostats')
+    check(re.fullmatch(r'(?:encode|decode|metric)-[A-Za-z0-9.-]+', label) is not None,
+          'Invalid diagnostic label')
+    command = ['ffmpeg', '-hide_banner', '-nostdin', '-xerror', '-benchmark',
+               '-stats_period', '1', '-progress', 'pipe:1', *args]
+    write_json(work / f'{label}.command.json', command)
+    start = time.monotonic()
+    last = start - 15
+    fields = {}
+    print(f'phase_begin={label}', flush=True)
+    with (work / f'{label}.log').open('wb') as log, progress_path.open('wb') as progress:
+        with subprocess.Popen(command, cwd=work, env=child_env(), stdout=subprocess.PIPE,
+                              stderr=log) as process:
+            for line in process.stdout:
+                progress.write(line)
+                progress.flush()
+                key, sep, value = line.decode('utf-8', errors='replace').strip().partition('=')
+                value = value.strip()
+                if sep and key in ('frame', 'fps', 'total_size', 'out_time_us', 'speed'):
+                    if re.fullmatch(r'-?\d+(?:\.\d+)?x?', value):
+                        fields[key] = value
+                if key == 'progress' and value in ('continue', 'end'):
+                    now = time.monotonic()
+                    if now - last >= 15 or value == 'end':
+                        numeric = ' '.join(f'{k}={v}' for k, v in fields.items())
+                        print(f'phase_progress={label} elapsed={now-start:.1f}s {numeric} progress={value}', flush=True)
+                        last = now
+                    fields.clear()
+            status = process.wait()
+    print(f'phase_end={label} exit={status} elapsed={time.monotonic()-start:.1f}s', flush=True)
+    check(status == 0, f'FFmpeg {label.split("-")[0]} failed')
+    check('progress=end' in progress_path.read_text(), 'Missing terminal FFmpeg progress')
+    return (work / f'{label}.log').read_text(encoding='utf-8', errors='replace')
 
 
 def bench(log):
@@ -236,8 +278,9 @@ def compare_format(source, output):
 
 def packet_stats(work, name):
     raw = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets',
-                          '-show_entries', 'packet=size,flags', '-of', 'json', name], cwd=work,
+                          '-show_entries', 'packet=pts,dts,duration,size,flags', '-of', 'json', name], cwd=work,
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=child_env(), check=True)
+    (work / f'packets-{name}.json').write_bytes(raw.stdout)
     packets = json.loads(raw.stdout)['packets']
     sizes = [int(p['size']) for p in packets]
     keys = [int(p['size']) for p in packets if 'K' in p.get('flags', '')]
@@ -250,20 +293,26 @@ def packet_stats(work, name):
 def metrics(work, name, n, fps):
     align = f'settb=expr={fps.denominator}/{fps.numerator},setpts=N'
     graph = (f'[0:v]{align},split=3[dv][dp][ds];[1:v]trim=end_frame={n},{align},split=3[rv][rp][rs];'
-             '[dv][rv]libvmaf=n_threads=4:shortest=1:repeatlast=0:log_fmt=json:log_path=metric.json[v];'
-             '[dp][rp]psnr=shortest=1:repeatlast=0[p];[ds][rs]ssim=shortest=1:repeatlast=0[s]')
+             f'[dv][rv]libvmaf=n_threads=4:shortest=1:repeatlast=0:log_fmt=json:log_path=metric-{name}.json[v];'
+             f'[dp][rp]psnr=stats_file=psnr-{name}.txt:stats_version=2:shortest=1:repeatlast=0[p];'
+             f'[ds][rs]ssim=stats_file=ssim-{name}.txt:shortest=1:repeatlast=0[s]')
     # Bound reference decoding as well as the exact trim; allow timestamp rounding/reordering.
     reference_seconds = str(float(Fraction(n + 8, 1) / fps + 1))
     log = run_ffmpeg(work, 'metric-' + name, ['-noautorotate', '-i', name, '-noautorotate', '-t', reference_seconds, '-i', 'source.mp4',
                      '-filter_complex', graph, '-map', '[v]', '-map', '[p]', '-map', '[s]', '-an', '-f', 'null', '-'])
-    d = read_json(work / 'metric.json')
+    d = read_json(work / f'metric-{name}.json')
     check(len(d['frames']) == n, 'Metric frame count mismatch')
+    for metric in ('psnr', 'ssim'):
+        rows = re.findall(r'^n:\s*\d+', (work / f'{metric}-{name}.txt').read_text(), re.M)
+        check(len(rows) == n, 'Per-frame metric count mismatch')
     scores = [float(x['metrics']['vmaf']) for x in d['frames']]
     psnr = re.findall(r'PSNR y:([\d.inf]+) u:([\d.inf]+) v:([\d.inf]+) average:([\d.inf]+)', log)
     ssim = re.findall(r'SSIM Y:([\d.]+).*? All:([\d.]+)', log)
     check(bool(psnr and ssim), 'Missing PSNR/SSIM measurements')
-    return {'vmaf': d['pooled_metrics']['vmaf']['mean'], 'vmaf_p5': percentile(scores, .05),
-            'psnr_yuv_average': list(psnr[-1]), 'ssim_y': float(ssim[-1][0]), 'ssim': float(ssim[-1][1])}
+    return {'vmaf': d['pooled_metrics']['vmaf']['mean'], 'vmaf_p1': percentile(scores, .01),
+            'vmaf_p5': percentile(scores, .05), 'vmaf_p50': percentile(scores, .5), 'vmaf_min': min(scores),
+            'psnr_yuv_average': list(psnr[-1]), 'ssim_y': float(ssim[-1][0]), 'ssim': float(ssim[-1][1]),
+            'quality_benchmark': bench(log)}
 
 
 def output_name(stem, p, t, c, n, suffix=''):
@@ -271,8 +320,44 @@ def output_name(stem, p, t, c, n, suffix=''):
     return f'{stem}[av1-svt-p{p}-t{t}-crf{c}-{scope}{suffix}].mp4'
 
 
+def encoding_statistics(work, label, n):
+    pre = (work / f'enc-pre-{label}.txt').read_text().splitlines()
+    check(len(pre) == n, 'Encoder input frame count mismatch')
+    result = {'encoder_input_frames': len(pre)}
+    for prefix in ('enc-post', 'mux-pre'):
+        rows = [line.split() for line in (work / f'{prefix}-{label}.txt').read_text().splitlines()]
+        check(bool(rows) and all(len(row) == 6 for row in rows), 'Missing or malformed packet statistics')
+        result[prefix.replace('-', '_') + '_packets'] = len(rows)
+        result[prefix.replace('-', '_') + '_bytes'] = sum(int(row[4]) for row in rows)
+    return result
+
+
+def evidence_files(work, label, name):
+    names = ['source-probe.json', 'source-motion.txt', 'decode-source.mp4.log',
+             'decode-source.mp4.progress', 'decode-source.mp4.command.json',
+             f'probe-{name}.json', f'packets-{name}.json', f'metric-{name}.json',
+             f'psnr-{name}.txt', f'ssim-{name}.txt', f'enc-pre-{label}.txt',
+             f'enc-post-{label}.txt', f'mux-pre-{label}.txt']
+    for phase in (f'encode-{label}', f'decode-{name}', f'metric-{name}'):
+        names.extend(f'{phase}.{ext}' for ext in ('log', 'progress', 'command.json'))
+    records = {}
+    for file in names:
+        data = (work / file).read_bytes()
+        encoding = 'utf-8'
+        try:
+            text = data.decode(encoding)
+        except UnicodeDecodeError:
+            # Preserve every original byte even if private metadata is not UTF-8.
+            encoding = 'latin-1'
+            text = data.decode(encoding)
+        records[file] = {'encoding': encoding, 'content': text, 'bytes': len(data),
+                         'sha256': hashlib.sha256(data).hexdigest()}
+    return records
+
+
 def benchmark(work):
     source = probe(work / 'source.mp4')
+    write_json(work / 'source-probe.json', source)
     pixel = source.get('pix_fmt')
     check(pixel in PIXELS, 'Unsupported native pixel format; no conversion authorized')
     check(source.get('field_order') in ('progressive', *UNKNOWN), 'Interlaced input is unsupported')
@@ -285,14 +370,19 @@ def benchmark(work):
     original = decode(work, 'source.mp4', cap, fps, pixel, motion=True)
     n = original['frames']
     check(0 < n <= cap, 'Source frame cap mismatch')
+    check((source['width'], source['height'], pixel, fps, n) == (3840, 2160, 'yuv420p', 60, 3600),
+          'Fixed F4-D0 native sample changed')
     src_meta = read_json(work / 'input.json')
-    report = {'stage': 'F4-D0/D1', 'scope': 'video-only first N decoded frames',
+    report = {'stage': 'F4-D1-F1', 'scope': 'video-only first N decoded frames',
               'source': {**src_meta, 'format': {k: source.get(k) for k in (*ATTRS, 'codec_name', 'nb_frames')},
                          'frame_limit': cap, 'actual_frames': n, 'prefix_decode': original,
                          'motion': sample_motion(work, n, PIXELS[pixel])},
               'run_id': os.environ['GITHUB_RUN_ID'], 'attempt': os.environ['GITHUB_RUN_ATTEMPT'],
               'commit': os.environ.get('GITHUB_SHA'),
-              'build': (Path(os.environ['FFMPEG_PREFIX']) / 'build-info.txt').read_text(), 'cases': []}
+              'build': (Path(os.environ['FFMPEG_PREFIX']) / 'build-info.txt').read_text(),
+              'runner_cpu': json.loads(subprocess.check_output(['lscpu', '-J'], env=child_env())),
+              'cases': []}
+    config, repo, info = publication_context(report)
     print('source_summary=' + json.dumps({'width': source['width'], 'height': source['height'],
           'bit_depth': PIXELS[pixel], 'fps': str(fps), 'frame_limit': cap, 'actual_frames': n,
           'key_frames': original['key_frames'], 'motion': report['source']['motion']}), flush=True)
@@ -303,7 +393,10 @@ def benchmark(work):
         args = ['-noautorotate', '-i', 'source.mp4', '-map', '0:v:0', '-map_metadata', '-1', '-map_chapters', '-1',
                 '-an', '-sn', '-dn', '-c:v', 'libsvtav1', '-preset', str(p), '-crf', str(c),
                 '-svtav1-params', f'tune={t}', '-pix_fmt', '+' + pixel, '-fps_mode', 'passthrough',
-                '-frames:v', str(n), '-tag:v', 'av01', '-movflags', '+faststart', name]
+                '-frames:v', str(n), '-tag:v', 'av01', '-movflags', '+faststart',
+                '-stats_enc_pre:v', f'enc-pre-{label}.txt', '-stats_enc_pre_fmt:v', '{n} {tb} {pts}',
+                '-stats_enc_post:v', f'enc-post-{label}.txt', '-stats_enc_post_fmt:v', '{n} {tb} {pts} {dts} {size} {key}',
+                '-stats_mux_pre:v', f'mux-pre-{label}.txt', '-stats_mux_pre_fmt:v', '{n} {tb} {pts} {dts} {size} {key}', name]
         log = run_ffmpeg(work, 'encode-' + label, args)
         check(re.search(r'preset / tune / pred struct\s*:\s*' + str(p) + r'\s*/\s*' + TUNES[t] + r'\s*/\s*random access', log) is not None,
               'Native Preset/Tune confirmation missing')
@@ -311,16 +404,21 @@ def benchmark(work):
               'Native CRF confirmation missing')
         out = work / name
         check(0 < out.stat().st_size <= release.ASSET_LIMIT, 'Sample exceeds single-asset size limit')
-        compare_format(source, probe(out))
+        print(f'phase_begin=probe-{label}', flush=True)
+        output_probe = probe(out)
+        write_json(work / f'probe-{name}.json', output_probe)
+        compare_format(source, output_probe)
         decoded = decode(work, name, None, fps, pixel)
         check(decoded['frames'] == n, 'Independent decoded frame count mismatch')
         measured = {'preset': p, 'tune': t, 'crf': c, 'frames': n, 'local_name': name,
                     'file_bytes': out.stat().st_size, 'encode': bench(log), 'decode': decoded,
-                    'command': args, **packet_stats(work, name), **metrics(work, name, n, fps)}
-        report['cases'].append(measured)
-        write_json(work / 'report.json', report)
+                    'command': args, **encoding_statistics(work, label, n),
+                    **packet_stats(work, name), **metrics(work, name, n, fps)}
         summary = {k: v for k, v in measured.items() if k not in ('command', 'local_name')}
         print('case_summary=' + json.dumps(summary, allow_nan=False), flush=True)
+        publish_case(work, report, measured, config, repo, info['id'])
+        report['cases'].append(measured)
+        write_json(work / 'report.json', report)
     print('benchmark=pass cases=6', flush=True)
 
 
@@ -362,51 +460,152 @@ def exact_upload(repo, release_id, path, name):
     return {'id': identity, 'name': name, 'label': name, 'size': item['size'], 'digest': item['digest']}
 
 
-def unique_name(base, extension, existing, run, attempt):
-    name = base + ']' + extension
-    if name in existing:
-        name = base + f'-r{run}-a{attempt}]' + extension
-    check(name not in existing, 'Release name collision; no overwrite authorized')
-    return name
+def expected_names(stem, n):
+    videos = {output_name(stem, p, t, c, n) for p, t, c in CASES}
+    return videos | {name.removesuffix('.mp4') + '.evidence.json' for name in videos} | {
+        f'{stem}[av1-svt-f4-d1-first{n}].report.{ext}' for ext in ('json', 'md')}
 
 
-def publish(work):
+def verify_asset(item, expected, name):
+    check(item.get('state') == 'uploaded' and item.get('name') == name and
+          item.get('label') == name and item.get('size') == expected['size'] and
+          item.get('digest') == expected['digest'] and
+          ('id' not in expected or item.get('id') == expected['id']), 'Published asset verification failed')
+    return {key: item[key] for key in ('id', 'name', 'label', 'size', 'digest')}
+
+
+def publish_asset(repo, release_id, path, name, allowed, run, attempt):
+    """Replace only an explicitly named derivative, never the protected 17 assets."""
+    check(name in allowed and str(run).isdecimal() and str(attempt).isdecimal(), 'Unauthorized output name/run')
+    expected = release.local_asset(path)
+    assets = all_assets(repo, release_id)
+    collisions = [a for a in assets if a['name'].casefold() == name.casefold()]
+    check(len(collisions) <= 1, 'Ambiguous output name collision')
+    if not collisions:
+        return exact_upload(repo, release_id, path, name)
+    old = collisions[0]
+    check(old['id'] not in PROTECTED_ASSET_IDS and old['name'] == name and
+          old.get('state') == 'uploaded' and old.get('label') in (name, '', None),
+          'Protected or ambiguous same-name asset; no overwrite')
+    if old.get('digest') == expected['digest'] and old.get('size') == expected['size'] and old.get('label') == name:
+        return verify_asset(old, expected, name)
+    # Keep the former artifact until the new bytes exist remotely. A failed final
+    # rename leaves a verified staging asset; it is not automatically deleted.
+    staged = f'av1-result-stage-{run}-{attempt}-{old["id"]}{Path(name).suffix}'
+    check(not any(a['name'].casefold() == staged.casefold() for a in assets), 'Staging name collision')
+    new = exact_upload(repo, release_id, path, staged)
+    old_endpoint = f'repos/{repo}/releases/assets/{old["id"]}'
+    new_endpoint = f'repos/{repo}/releases/assets/{new["id"]}'
+    current = release.api(old_endpoint)
+    check(all(current.get(k) == old.get(k) for k in ('id', 'name', 'label', 'state', 'size', 'digest')),
+          'Former asset changed during replacement')
+    verify_asset(release.api(new_endpoint), {**expected, 'id': new['id']}, staged)
+    check(new['id'] != old['id'] and new['id'] not in PROTECTED_ASSET_IDS, 'Invalid staged asset identity')
+    release.gh('api', '--hostname', 'github.com', '--method', 'DELETE', old_endpoint, write=True, timeout=120)
+    try:
+        release.gh('api', '--hostname', 'github.com', '--method', 'PATCH', new_endpoint,
+                   '-f', f'name={name}', '-f', f'label={name}', write=True, timeout=120)
+    except Exception:
+        raise ValidationError('Replacement uploaded; final rename failed; staging asset retained') from None
+    return verify_asset(release.api(new_endpoint), {**expected, 'id': new['id']}, name)
+
+
+def publication_context(report):
     config, repo, tag = source_config()
     info, assets, _ = resolve_source(config, repo, tag)
     check_write_read(repo, tag, info['id'])
-    report = read_json(work / 'report.json')
     check(report['source']['release_id'] == info['id'] and report['source']['name'] == config['source_name'] and
           report['source']['bytes'] == config['source_size'] and
           report['source']['sha256'] == release.original_digest(repo, assets), 'Source identity changed before publication')
-    check([(r['preset'], r['tune'], r['crf']) for r in report['cases']] == list(CASES), 'Six completed cases required')
-    run, attempt = report['run_id'], report['attempt']
-    check(run.isdecimal() and attempt.isdecimal(), 'Invalid run identity')
+    return config, repo, info
+
+
+def publish_case(work, report, row, config, repo, release_id):
     n = report['source']['actual_frames']
     stem = Path(config['source_name']).stem
-    existing = {a['name'] for a in assets}
-    for r in report['cases']:
-        base = output_name(stem, r['preset'], r['tune'], r['crf'], n).removesuffix('].mp4')
-        name = unique_name(base, '.mp4', existing, run, attempt)
-        r['asset'] = exact_upload(repo, info['id'], work / r['local_name'], name)
-        existing.add(name)
-        print(f'video_upload={r["preset"]}/{r["tune"]}/{r["crf"]} verified', flush=True)
-    base = f'{stem}[av1-svt-f4-d1-first{n}'
-    # Keep both reports in the same run-specific name group if either name collides.
-    if any(base + ']' + ext in existing for ext in ('.report.json', '.report.md')):
-        base += f'-r{run}-a{attempt}'
-    check(not any(base + ']' + ext in existing for ext in ('.report.json', '.report.md')), 'Report name collision')
+    run, attempt = report['run_id'], report['attempt']
+    p, t, c = (row[key] for key in ('preset', 'tune', 'crf'))
+    check((p, t, c) in CASES and row['frames'] == n, 'Unapproved case or sample size')
+    label = f'p{p}-t{t}-crf{c}'
+    local = label + '.mp4'
+    check(row['local_name'] == local, 'Unexpected local sample name')
+    name = output_name(stem, p, t, c, n)
+    allowed = expected_names(stem, n)
+    evidence = {**{key: value for key, value in report.items() if key != 'cases'},
+                'case': row, 'raw': evidence_files(work, label, local)}
+    print(f'phase_begin=publish-{label}', flush=True)
+    row['output_identity'] = release.local_asset(work / local)
+    evidence_path = work / f'{label}.evidence.json'
+    write_json(evidence_path, evidence)
+    row['evidence_asset'] = publish_asset(repo, release_id, evidence_path,
+        name.removesuffix('.mp4') + '.evidence.json', allowed, run, attempt)
+    print(f'case_evidence={p}/{t}/{c} verified', flush=True)
+
+
+def select_winner(rows):
+    """Choose the smallest measured video without regression on four baseline metrics."""
+    check([(r['preset'], r['tune'], r['crf']) for r in rows] == list(CASES),
+          'Six completed cases required for winner selection')
+
+    def quality(row):
+        values = (float(row['vmaf']), float(row['vmaf_p5']),
+                  float(row['psnr_yuv_average'][3]), float(row['ssim']))
+        check(all(not math.isnan(v) and v >= 0 for v in values), 'Invalid quality measurement')
+        check(all(math.isfinite(values[i]) for i in (0, 1, 3)), 'Non-finite quality measurement')
+        check(values[0] <= 100 and values[1] <= 100 and values[3] <= 1,
+              'Quality measurement outside expected range')
+        check(row['packet_bytes'] > 0 and math.isfinite(row['encode']['seconds']) and
+              row['encode']['seconds'] > 0, 'Invalid rate or time measurement')
+        return values
+
+    target = quality(rows[0])
+    evaluated = [(row, quality(row)) for row in rows]
+    eligible = [(row, q) for row, q in evaluated if all(v >= b for v, b in zip(q, target))]
+    # Stable matrix order resolves exact ties; no weighted quality score or extrapolation.
+    winner, _ = min(eligible, key=lambda item: (item[0]['packet_bytes'],
+                   *(-v for v in item[1]), item[0]['encode']['seconds']))
+    for row, q in evaluated:
+        row['winner_eligible'] = all(v >= b for v, b in zip(q, target))
+        row['winner'] = row is winner
+    return winner
+
+
+def publish(work):
+    report = read_json(work / 'report.json')
+    config, repo, info = publication_context(report)
+    check([(r['preset'], r['tune'], r['crf']) for r in report['cases']] == list(CASES), 'Six completed cases required')
+    run, attempt = report['run_id'], report['attempt']
+    n = report['source']['actual_frames']
+    stem = Path(config['source_name']).stem
+    allowed = expected_names(stem, n)
+    assets = {a['id']: a for a in all_assets(repo, info['id'])}
+    for row in report['cases']:
+        name = output_name(stem, row['preset'], row['tune'], row['crf'], n)
+        record = row['evidence_asset']
+        verify_asset(assets.get(record['id'], {}), record, name.removesuffix('.mp4') + '.evidence.json')
+    winner = select_winner(report['cases'])
+    name = output_name(stem, winner['preset'], winner['tune'], winner['crf'], n)
+    local = work / winner['local_name']
+    check(release.local_asset(local) == winner['output_identity'], 'Selected output changed since evidence')
+    winner['asset'] = publish_asset(repo, info['id'], local, name, allowed, run, attempt)
+    report['selection'] = {'policy': 'minimum packet bytes subject to baseline VMAF mean/P5, PSNR average and SSIM non-regression',
+                           'baseline': list(CASES[0]), 'winner': [winner[k] for k in ('preset', 'tune', 'crf')],
+                           'asset': winner['asset']}
+    base = f'{stem}[av1-svt-f4-d1-first{n}]'
     report['status'] = 'complete'
-    write_json(work / 'report.json', report)
-    lines = ['# F4-D1 video-only sample benchmark', '', f'Frames: {n}', '',
-             '| Preset | Tune | CRF | Packet bytes | VMAF | PSNR avg | SSIM | Encode seconds |',
-             '|---:|---:|---:|---:|---:|---:|---:|---:|']
+    lines = ['# F4-D1 video-only sample benchmark', '', f'Run: {run}, attempt: {attempt}', f'Frames: {n}', '',
+             'Selection: ' + report['selection']['policy'],
+             f'Winner: {winner["preset"]}/{winner["tune"]}/{winner["crf"]}', '',
+             '| Preset | Tune | CRF | Packet bytes | VMAF | PSNR avg | SSIM | Encode seconds | Eligible | Selected |',
+             '|---:|---:|---:|---:|---:|---:|---:|---:|---|---|']
     for r in report['cases']:
         lines.append(f'| {r["preset"]} | {r["tune"]} | {r["crf"]} | {r["packet_bytes"]} | '
-                     f'{r["vmaf"]:.6f} | {r["psnr_yuv_average"][3]} | {r["ssim"]:.6f} | {r["encode"]["seconds"]:.3f} |')
+                     f'{r["vmaf"]:.6f} | {r["psnr_yuv_average"][3]} | {r["ssim"]:.6f} | {r["encode"]["seconds"]:.3f} | {r["winner_eligible"]} | {r["winner"]} |')
     (work / 'report.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    exact_upload(repo, info['id'], work / 'report.md', base + '].report.md')
-    exact_upload(repo, info['id'], work / 'report.json', base + '].report.json')
-    print('publication=pass videos=6 reports=2 exact_names=true', flush=True)
+    write_json(work / 'report.json', report)
+    publish_asset(repo, info['id'], work / 'report.md', base + '.report.md', allowed, run, attempt)
+    publish_asset(repo, info['id'], work / 'report.json', base + '.report.json', allowed, run, attempt)
+    print('publication=pass videos=1 evidence=6 reports=2 exact_names=true', flush=True)
 
 
 def main():
