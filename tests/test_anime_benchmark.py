@@ -1,6 +1,6 @@
 # Requirements: old/new result naming compatibility and scoped private release uploads.
 # Unknowns: real GitHub normalization and actual source format; mocks do not establish remote success.
-# Risks: only replace scoped derivatives, never original/history; no real remote requests in these tests.
+# Risks: only replace scoped derivatives by deterministic names; no real remote requests in these tests.
 import hashlib
 import io
 import json
@@ -43,8 +43,9 @@ class AnimeTests(unittest.TestCase):
         self.assertEqual(len(allowed), 14)
         self.assertIn(name, allowed)
         self.assertIn(name.removesuffix('.mp4') + '.evidence.json', allowed)
-        self.assertNotIn('clip.mp4.part001', allowed)
-        self.assertNotIn('av1-result-old.mp4', allowed)
+        names = allowed | {anime.asset_name(label) for label in allowed}
+        for original in ('clip.mp4', 'clip.mp4.part001', 'clip.mp4.sha256', 'SHA256SUMS', 'av1-result-old.mp4'):
+            self.assertNotIn(original, names)
 
     def test_source_config_and_credential_isolation(self):
         env = {'GH_TOKEN': 'read', 'GH_RELEASE_WRITE_TOKEN': 'write',
@@ -162,7 +163,8 @@ class AnimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'new.mp4'
             path.write_bytes(b'new')
-            with patch.object(anime, 'all_assets', return_value=[old]), \
+            with patch.object(anime, 'all_assets', return_value=[old, asset('clip.mp4.part001', identity=7),
+                                                                asset('av1-result-old.mp4', identity=8)]), \
                  patch.object(anime, 'exact_upload', return_value=new) as upload, \
                  patch.object(release, 'api', side_effect=[old, new, final]), patch.object(release, 'gh') as write:
                 self.assertEqual(anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')['id'], 100)
@@ -177,18 +179,17 @@ class AnimeTests(unittest.TestCase):
                 upload.assert_not_called()
                 write.assert_not_called()
 
-    def test_replacement_protects_history_and_failed_upload(self):
+    def test_replacement_rejects_ambiguous_names_and_failed_upload(self):
         name = anime.output_name('clip', 6, 1, 30, 12)
         allowed = anime.expected_names('clip', 12)
         old = asset(anime.asset_name(name), b'old', 99, name)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'new.mp4'
             path.write_bytes(b'new')
-            for item in ({**old, 'id': next(iter(anime.PROTECTED_ASSET_IDS))}, {**old, 'name': name.upper()},
-                         {**old, 'label': 'other'}):
+            for item in ({**old, 'name': name.upper()}, {**old, 'label': 'other'}):
                 with self.subTest(item=item), patch.object(anime, 'all_assets', return_value=[item]), \
                      patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
-                    with self.assertRaisesRegex(ValueError, 'Protected or ambiguous'):
+                    with self.assertRaisesRegex(ValueError, 'Ambiguous'):
                         anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')
                     upload.assert_not_called()
                     write.assert_not_called()
@@ -492,7 +493,7 @@ class NameCompatibilityTests(unittest.TestCase):
                             [old, {**old, 'id': 100, 'name': 'different.mp4'}]):
                 with self.subTest(entries=entries), patch.object(anime, 'all_assets', return_value=entries), \
                      patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
-                    with self.assertRaisesRegex(ValueError, 'Protected or ambiguous|Ambiguous'):
+                    with self.assertRaisesRegex(ValueError, 'Ambiguous'):
                         anime.publish_asset('o/r', 9, path, name, anime.expected_names('clip', 12), '123', '1')
                     upload.assert_not_called()
                     write.assert_not_called()

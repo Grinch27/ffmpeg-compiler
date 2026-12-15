@@ -18,8 +18,8 @@
 # CAMBI: https://github.com/Netflix/vmaf/blob/master/resource/doc/cambi.md
 #   4K viewing models and banding; record actual version/model, never mix scores.
 # F4-D1-F1: six native 4K60/3600-frame samples; preserve per-case raw evidence.
-# F4-D1-F2: no explicit Step-level timeout-minutes anywhere in this workflow.
-# Retain Job-level limits and operation-specific network timeouts.
+# F4-D1-F4: use GitHub-hosted default Job and Step time limits.
+# Retain operation-specific network timeouts.
 # Publish encode/decode evidence first; update the same JSON after full metrics.
 # Partial evidence is not eligible for final video selection; no interim MP4 uploads.
 #   Only after all six pass, publish one video: minimum output packet bytes among
@@ -27,7 +27,7 @@
 #   This is a conservative measured-quality rule, not a subjective optimum.
 #   P8/T1/CRF28 is a combined configuration; T5/CRF36 is compared with T1/CRF36.
 #   Retain original evaluation model; 4K VMAF, XPSNR and CAMBI are separate research.
-#   Same-name replacement only for scoped outputs; protect all original/history assets.
+#   Same-name replacement only for deterministic scoped derivatives; no unrelated deletion.
 # F4-D1-F3: deterministic dot-separated Asset Name, exact bracketed Label.
 # Verify ID, size, SHA-256 and state; no arbitrary filename normalization.
 name: "(ffmpeg-image)test"
@@ -102,7 +102,6 @@ jobs:
     needs: runner-image
     if: github.repository == 'Grinch27/ffmpeg-compiler' && github.ref == 'refs/heads/main'
     runs-on: ${{ needs.runner-image.outputs.RUNNER_IMAGE }}
-    timeout-minutes: ${{ inputs.route != 'container' && (inputs.optimization == 'anime' || github.event_name == 'push') && 210 || 150 }}
     steps:
       - name: Checkout source
         uses: actions/checkout@main

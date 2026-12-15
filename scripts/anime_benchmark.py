@@ -4,7 +4,7 @@
 # Follow-up: CAMBI, GOP and SCM experiments; no full-film encoding in this stage.
 # Optimization: one reconstructed source, bounded prefix decode, no lossless reference copy.
 # Risks/verification: scoped same-name replacement; stage before deleting old derived asset.
-# Pending: real GitHub normalized-name replacement and full 4K60 evaluation; never overwrite source/history.
+# Pending: real GitHub normalized-name replacement and full 4K60 evaluation; replace only scoped derivatives.
 # Publish all case evidence, but only the final quality-constrained smallest video.
 # F4-D1-F2: persist encoded/decoded evidence before metric calculation.
 # F4-D1-F3: GitHub stores dot-separated Name and exact bracketed Label.
@@ -68,11 +68,7 @@ SOURCE = {
         '405894f98f59a895c41497db6d6ce264d6daa6ac4ed5f9e06418094a09b7121a',
     ],
 }
-APPROVED_BEFORE = '52056c2286bd862ac295b082f1f938c63b2114ca'
-# Immutable protection of the 17 pre-experiment assets, even if later renamed.
-PROTECTED_ASSET_IDS = frozenset({672545382, 672545327, 678667447, 678667374,
-    678564721, 678564407, 678564891, 678564546, 678564655, 671802815,
-    671818049, 671831119, 671847738, 671791429, 671791863, 671792070, 671791663})
+APPROVED_BEFORE = 'be672d04bdc554422bb2390c61d5f48ccbea3777'
 
 
 def source_config():
@@ -465,7 +461,7 @@ def exact_upload(repo, release_id, path, name):
     check(item.get('state') == 'uploaded' and item.get('size') == expected['size'] and
           item.get('digest') == expected['digest'], 'New asset size/digest mismatch')
     identity = item.get('id')
-    check(isinstance(identity, int) and identity > 0 and identity not in PROTECTED_ASSET_IDS,
+    check(isinstance(identity, int) and identity > 0,
           'Invalid new asset identity')
     endpoint = f'repos/{repo}/releases/assets/{identity}'
     return verify_asset(release.api(endpoint), {**expected, 'id': identity}, name)
@@ -486,7 +482,7 @@ def verify_asset(item, expected, name):
 
 
 def publish_asset(repo, release_id, path, name, allowed, run, attempt):
-    """Replace only an explicitly named derivative, never the protected 17 assets."""
+    """Replace only an explicitly named derivative in expected_names()."""
     check(name in allowed and str(run).isdecimal() and str(attempt).isdecimal(), 'Unauthorized output name/run')
     expected = release.local_asset(path)
     assets = all_assets(repo, release_id)
@@ -498,9 +494,9 @@ def publish_asset(repo, release_id, path, name, allowed, run, attempt):
     if not collisions:
         return exact_upload(repo, release_id, path, name)
     old = collisions[0]
-    check(old['id'] not in PROTECTED_ASSET_IDS and old['name'] == stored and
+    check(old['name'] == stored and
           old.get('state') == 'uploaded' and old.get('label') == name,
-          'Protected or ambiguous same-name asset; no overwrite')
+          'Ambiguous same-name asset; no overwrite')
     if old.get('digest') == expected['digest'] and old.get('size') == expected['size'] and old.get('label') == name:
         return verify_asset(old, expected, name)
     # Keep the former artifact until the new bytes exist remotely. A failed final
@@ -515,7 +511,7 @@ def publish_asset(repo, release_id, path, name, allowed, run, attempt):
     check(all(current.get(k) == old.get(k) for k in ('id', 'name', 'label', 'state', 'size', 'digest')),
           'Former asset changed during replacement')
     verify_asset(release.api(new_endpoint), {**expected, 'id': new['id']}, staged)
-    check(new['id'] != old['id'] and new['id'] not in PROTECTED_ASSET_IDS, 'Invalid staged asset identity')
+    check(new['id'] != old['id'], 'Invalid staged asset identity')
     release.gh('api', '--hostname', 'github.com', '--method', 'DELETE', old_endpoint, write=True, timeout=120)
     try:
         release.gh('api', '--hostname', 'github.com', '--method', 'PATCH', new_endpoint,
