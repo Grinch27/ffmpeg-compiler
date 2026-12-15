@@ -106,39 +106,30 @@ class AnimeTests(unittest.TestCase):
             with self.subTest(key=k), self.assertRaises(ValueError):
                 anime.compare_format(s, {**o, k: v})
 
-    def test_exact_upload_name_label_and_patch_only_new_asset(self):
+    def test_exact_upload_normalized_name_and_bracket_label(self):
         name = 'clip[av1-svt-p6-t1-crf30-first12].mp4'
-        original = asset('clip.mp4.part001', b'original', 1)
-        uploaded = asset(name, b'encoded', 99, name)
-        normalized = {**uploaded, 'name': 'clip.av1-svt-p6-t1-crf30-first12.mp4'}
+        stored = 'clip.av1-svt-p6-t1-crf30-first12.mp4'
+        uploaded = asset(stored, b'encoded', 99, name)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GH_RELEASE_WRITE_TOKEN': 'write'}, clear=True):
             path = Path(tmp) / 'local.mp4'
             path.write_bytes(b'encoded')
-            for initial in [uploaded, normalized]:
-                with self.subTest(initial=initial['name']), patch.object(anime.http.client, 'HTTPSConnection') as http, \
-                     patch.object(release, 'api', return_value=uploaded) as read, patch.object(release, 'gh') as write:
-                    response = http.return_value.getresponse.return_value
-                    response.status = 201
-                    response.read.return_value = json.dumps(initial).encode()
-                    result = anime.exact_upload('o/r', 9, path, name)
-                    self.assertEqual(result['name'], name)
-                    self.assertEqual(result['label'], name)
-                    self.assertEqual(result['digest'], uploaded['digest'])
-                    read.assert_called_once_with('repos/o/r/releases/assets/99')
-                    request = http.return_value.request.call_args
-                    self.assertIn('name=clip%5Bav1-', request.args[1])
-                    self.assertIn('label=clip%5Bav1-', request.args[1])
-                    self.assertNotIn('write', request.args[1])
-                    if initial == normalized:
-                        self.assertEqual(write.call_args.args[4:6], ('PATCH', 'repos/o/r/releases/assets/99'))
-                        self.assertTrue(write.call_args.kwargs['write'])
-                    else:
-                        write.assert_not_called()
-                    self.assertEqual(original['name'], 'clip.mp4.part001')
+            with patch.object(anime.http.client, 'HTTPSConnection') as http, \
+                 patch.object(release, 'api', return_value=uploaded) as read, patch.object(release, 'gh') as write:
+                response = http.return_value.getresponse.return_value
+                response.status = 201
+                response.read.return_value = json.dumps(uploaded).encode()
+                result = anime.exact_upload('o/r', 9, path, name)
+                self.assertEqual(result, {key: uploaded[key] for key in ('id', 'name', 'label', 'size', 'digest')})
+                read.assert_called_once_with('repos/o/r/releases/assets/99')
+                request = http.return_value.request.call_args
+                self.assertIn('name=clip.av1-svt-p6-t1-crf30-first12.mp4', request.args[1])
+                self.assertIn('label=clip%5Bav1-', request.args[1])
+                self.assertNotIn('write', request.args[1])
+                write.assert_not_called()
 
     def test_upload_stops_on_mismatch_and_conflict(self):
         name = 'clip[av1-svt-p6-t1-crf30-first12].mp4'
-        uploaded = asset(name, b'encoded', 99, name)
+        uploaded = asset(anime.asset_name(name), b'encoded', 99, name)
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'GH_RELEASE_WRITE_TOKEN': 'write'}, clear=True), \
              patch.object(anime.http.client, 'HTTPSConnection') as http, patch.object(release, 'api') as read, \
              patch.object(release, 'gh') as write:
@@ -157,17 +148,17 @@ class AnimeTests(unittest.TestCase):
                 anime.exact_upload('o/r', 9, path, name)
             response.read.return_value = json.dumps(uploaded).encode()
             read.return_value = {**uploaded, 'label': 'wrong'}
-            with self.assertRaisesRegex(ValueError, 'Exact bracket'):
+            with self.assertRaisesRegex(ValueError, 'Published asset verification'):
                 anime.exact_upload('o/r', 9, path, name)
             write.assert_not_called()
 
     def test_scoped_replace_and_identical_reuse(self):
         name = anime.output_name('clip', 6, 1, 30, 12)
         allowed = anime.expected_names('clip', 12)
-        old = asset(name, b'old', 99, name)
+        old = asset(anime.asset_name(name), b'old', 99, name)
         staged = 'av1-result-stage-123-1-99.mp4'
         new = asset(staged, b'new', 100, staged)
-        final = {**new, 'name': name, 'label': name}
+        final = {**new, 'name': anime.asset_name(name), 'label': name}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'new.mp4'
             path.write_bytes(b'new')
@@ -179,6 +170,7 @@ class AnimeTests(unittest.TestCase):
                 self.assertEqual([call.args[4:6] for call in write.call_args_list],
                                  [('DELETE', 'repos/o/r/releases/assets/99'), ('PATCH', 'repos/o/r/releases/assets/100')])
                 self.assertTrue(all(call.kwargs['write'] for call in write.call_args_list))
+                self.assertEqual(write.call_args.args[6:], ('-f', f'name={anime.asset_name(name)}', '-f', f'label={name}'))
             with patch.object(anime, 'all_assets', return_value=[final]), \
                  patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
                 self.assertEqual(anime.publish_asset('o/r', 9, path, name, allowed, '123', '1')['id'], 100)
@@ -188,7 +180,7 @@ class AnimeTests(unittest.TestCase):
     def test_replacement_protects_history_and_failed_upload(self):
         name = anime.output_name('clip', 6, 1, 30, 12)
         allowed = anime.expected_names('clip', 12)
-        old = asset(name, b'old', 99, name)
+        old = asset(anime.asset_name(name), b'old', 99, name)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'new.mp4'
             path.write_bytes(b'new')
@@ -214,7 +206,7 @@ class AnimeTests(unittest.TestCase):
     def test_replacement_aborts_on_changed_old_and_retains_staging_on_rename_error(self):
         name = anime.output_name('clip', 6, 1, 30, 12)
         allowed = anime.expected_names('clip', 12)
-        old = asset(name, b'old', 99, name)
+        old = asset(anime.asset_name(name), b'old', 99, name)
         staged = 'av1-result-stage-123-1-99.mp4'
         new = asset(staged, b'new', 100, staged)
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,7 +259,7 @@ class AnimeTests(unittest.TestCase):
             def send(repo, release_id, path, name):
                 self.assertEqual((repo, release_id), ('o/r', 9))
                 self.assertTrue(path.is_file())
-                item = asset(name, path.read_bytes(), 100 + len(seen), name)
+                item = asset(anime.asset_name(name), path.read_bytes(), 100 + len(seen), name)
                 if name.endswith('.evidence.json'):
                     evidence = anime.read_json(path)
                     self.assertEqual(evidence['raw'], {'private.log': 'raw'})
@@ -296,7 +288,7 @@ class AnimeTests(unittest.TestCase):
             self.assertEqual(len(seen), 9)
             names = [item['name'] for item in seen]
             self.assertEqual(sum(n.endswith('.mp4') for n in names), 1)
-            self.assertIn('clip[av1-svt-p6-t1-crf36-first12].mp4', names)
+            self.assertIn('clip.av1-svt-p6-t1-crf36-first12.mp4', names)
             self.assertEqual(sum(n.endswith('.evidence.json') for n in names), 6)
             self.assertEqual(sum(n.endswith('.report.json') or n.endswith('.report.md') for n in names), 2)
             self.assertNotIn('private.log', names)
@@ -455,6 +447,104 @@ class StageEvidenceTests(unittest.TestCase):
                 anime.benchmark(self.work)
         self.assertEqual(order, [('upload', 'clip[av1-svt-p6-t1-crf30-first3600].evidence.json', 'encoded_decoded'), ('metric',)])
         self.assertFalse((self.work / 'report.json').exists())
+
+
+# F4-D1-F3: observed normalization, exact mapping and safe replacement.
+class NameCompatibilityTests(unittest.TestCase):
+    def test_all_derivative_names_and_staging_are_deterministic(self):
+        labels = anime.expected_names('clip', 3600)
+        self.assertEqual(len(labels), 14)
+        names = {anime.asset_name(label) for label in labels}
+        self.assertEqual(len(names), 14)
+        for label in labels:
+            self.assertEqual(anime.asset_name(label), label.replace('[', '.').replace(']', ''))
+        for ext in ('mp4', 'json', 'md'):
+            name = f'av1-result-stage-123-1-99.{ext}'
+            self.assertEqual(anime.asset_name(name), name)
+        for name in ('clip.mp4.part001', '../clip[av1-svt-p6-t1-crf30-first12].mp4',
+                     'clip[other].mp4', 'clip[av1-svt-p6-t1-crf30-first12].exe'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Unsupported'):
+                anime.asset_name(name)
+
+    def test_existing_run17_metadata_reuses_exact_identity(self):
+        label = anime.output_name('liuying-xjiaotuan', 6, 1, 30, 3600).removesuffix('.mp4') + '.evidence.json'
+        old = {'id': 880476976, 'name': 'liuying-xjiaotuan.av1-svt-p6-t1-crf30-first3600.evidence.json',
+               'label': label, 'state': 'uploaded', 'size': 3348059,
+               'digest': 'sha256:' + 'a' * 64}  # Synthetic digest; no private evidence content in test.
+        allowed = anime.expected_names('liuying-xjiaotuan', 3600)
+        with patch.object(release, 'local_asset', return_value={'size': old['size'], 'digest': old['digest']}), \
+             patch.object(anime, 'all_assets', return_value=[old]), \
+             patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
+            result = anime.publish_asset('o/r', 9, Path('synthetic.json'), label, allowed, '123', '1')
+            self.assertEqual(result['id'], 880476976)
+            self.assertEqual(result['name'], old['name'])
+            upload.assert_not_called()
+            write.assert_not_called()
+
+    def test_conflicting_name_or_label_stops_before_any_write(self):
+        name = anime.output_name('clip', 6, 1, 30, 12)
+        old = asset(anime.asset_name(name), b'old', 99, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'new.mp4'
+            path.write_bytes(b'new')
+            for entries in ([{**old, 'label': ''}], [{**old, 'name': 'unexpected.mp4'}],
+                            [{**old, 'name': anime.asset_name(name).upper()}],
+                            [old, {**old, 'id': 100, 'name': 'different.mp4'}]):
+                with self.subTest(entries=entries), patch.object(anime, 'all_assets', return_value=entries), \
+                     patch.object(anime, 'exact_upload') as upload, patch.object(release, 'gh') as write:
+                    with self.assertRaisesRegex(ValueError, 'Protected or ambiguous|Ambiguous'):
+                        anime.publish_asset('o/r', 9, path, name, anime.expected_names('clip', 12), '123', '1')
+                    upload.assert_not_called()
+                    write.assert_not_called()
+
+    def test_remote_name_label_digest_and_id_must_match(self):
+        label = anime.output_name('clip', 6, 1, 30, 12)
+        item = asset(anime.asset_name(label), b'video', 99, label)
+        expected = {key: item[key] for key in ('id', 'size', 'digest')}
+        for key, value in [('name', label), ('label', item['name']), ('size', 999),
+                           ('digest', 'sha256:' + '0' * 64), ('id', 100), ('state', 'new')]:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'Published asset verification'):
+                anime.verify_asset({**item, key: value}, expected, label)
+        self.assertEqual(anime.verify_asset(item, expected, label)['id'], 99)
+
+    def test_stage_to_complete_replaces_normalized_evidence(self):
+        label = anime.output_name('clip', 6, 1, 30, 12).removesuffix('.mp4') + '.evidence.json'
+        stored = anime.asset_name(label)
+        allowed = anime.expected_names('clip', 12)
+        records = {}
+        calls = []
+        def upload(repo, release_id, path, name):
+            item = asset(anime.asset_name(name), path.read_bytes(), 100 + len(calls), name)
+            records[item['id']] = item
+            calls.append(('POST', name))
+            return anime.verify_asset(item, release.local_asset(path), name)
+        def api(endpoint):
+            return dict(records[int(endpoint.rsplit('/', 1)[1])])
+        def write(*args, **kwargs):
+            method, endpoint = args[4:6]
+            identity = int(endpoint.rsplit('/', 1)[1])
+            if method == 'DELETE':
+                del records[identity]
+            else:
+                records[identity].update(name=args[7].removeprefix('name='), label=args[9].removeprefix('label='))
+            calls.append((method, identity))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'case.json'
+            with patch.object(anime, 'all_assets', side_effect=lambda *_: list(records.values())), \
+                 patch.object(anime, 'exact_upload', side_effect=upload), \
+                 patch.object(release, 'api', side_effect=api), patch.object(release, 'gh', side_effect=write):
+                path.write_bytes(b'encoded_decoded')
+                first = anime.publish_asset('o/r', 9, path, label, allowed, '123', '1')
+                path.write_bytes(b'complete')
+                second = anime.publish_asset('o/r', 9, path, label, allowed, '123', '1')
+                self.assertEqual(len(records), 1)
+                self.assertNotEqual(first['id'], second['id'])
+                self.assertEqual(second['name'], stored)
+                self.assertEqual(second['label'], label)
+                self.assertEqual(second['digest'], release.local_asset(path)['digest'])
+                self.assertEqual([c[0] for c in calls], ['POST', 'POST', 'DELETE', 'PATCH'])
+                self.assertEqual(anime.publish_asset('o/r', 9, path, label, allowed, '123', '1'), second)
+                self.assertEqual(len(calls), 4)
 
 
 if __name__ == '__main__':

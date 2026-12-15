@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # Requirements: six native SVT-AV1 prefix samples from one authorized private Release.
-# Unknowns: source cadence/format, free disk, server preservation of brackets, PAT validity.
+# Unknowns: source cadence/format, free disk, remote replacement behavior, PAT validity.
 # Follow-up: CAMBI, GOP and SCM experiments; no full-film encoding in this stage.
 # Optimization: one reconstructed source, bounded prefix decode, no lossless reference copy.
 # Risks/verification: scoped same-name replacement; stage before deleting old derived asset.
-# Pending: real GitHub bracket preservation and 4K60 execution; never overwrite source/history.
+# Pending: real GitHub normalized-name replacement and full 4K60 evaluation; never overwrite source/history.
 # Publish all case evidence, but only the final quality-constrained smallest video.
 # F4-D1-F2: persist encoded/decoded evidence before metric calculation.
+# F4-D1-F3: GitHub stores dot-separated Name and exact bracketed Label.
 # Follow-up: native 4K VMAF, XPSNR and CAMBI capability research; retain current model.
 """F4-D0/D1 private sample benchmark; separate credential-bearing phases."""
 
@@ -67,7 +68,7 @@ SOURCE = {
         '405894f98f59a895c41497db6d6ce264d6daa6ac4ed5f9e06418094a09b7121a',
     ],
 }
-APPROVED_BEFORE = 'bb7c987941ccbb6599a998abdee021e56556197c'
+APPROVED_BEFORE = '52056c2286bd862ac295b082f1f938c63b2114ca'
 # Immutable protection of the 17 pre-experiment assets, even if later renamed.
 PROTECTED_ASSET_IDS = frozenset({672545382, 672545327, 678667447, 678667374,
     678564721, 678564407, 678564891, 678564546, 678564655, 671802815,
@@ -377,7 +378,7 @@ def benchmark(work):
     check((source['width'], source['height'], pixel, fps, n) == (3840, 2160, 'yuv420p', 60, 3600),
           'Fixed F4-D0 native sample changed')
     src_meta = read_json(work / 'input.json')
-    report = {'stage': 'F4-D1-F2', 'scope': 'video-only first N decoded frames',
+    report = {'stage': 'F4-D1-F3', 'scope': 'video-only first N decoded frames',
               'source': {**src_meta, 'format': {k: source.get(k) for k in (*ATTRS, 'codec_name', 'nb_frames')},
                          'frame_limit': cap, 'actual_frames': n, 'prefix_decode': original,
                          'motion': sample_motion(work, n, PIXELS[pixel])},
@@ -430,11 +431,23 @@ def benchmark(work):
     print('benchmark=pass cases=6', flush=True)
 
 
+def asset_name(label):
+    """Map only benchmark labels and internal staging labels to stored names."""
+    match = re.fullmatch(
+        r'([A-Za-z0-9][A-Za-z0-9._-]*)\[(av1-svt-(?:p\d+-t\d+-crf\d+|f4-d1)-first[1-9]\d*)\]'
+        r'(\.(?:mp4|evidence\.json|report\.json|report\.md))', label)
+    if match:
+        return f'{match[1]}.{match[2]}{match[3]}'
+    check(re.fullmatch(r'av1-result-stage-\d+-\d+-\d+\.(?:mp4|json|md)', label) is not None,
+          'Unsupported benchmark asset label')
+    return label
+
+
 def exact_upload(repo, release_id, path, name):
-    """Upload one new asset; enforce exact stored name and label, never clobber."""
+    """Upload a new asset with canonical stored Name and exact logical Label."""
     check(bool(os.environ.get('GH_RELEASE_WRITE_TOKEN')), 'WRITEONLY is unavailable')
     expected = release.local_asset(path)
-    query = urlencode({'name': name, 'label': name})
+    query = urlencode({'name': asset_name(name), 'label': name})
     conn = http.client.HTTPSConnection('uploads.github.com', timeout=1800)
     try:
         with path.open('rb') as stream:
@@ -451,21 +464,11 @@ def exact_upload(repo, release_id, path, name):
     item = json.loads(raw)
     check(item.get('state') == 'uploaded' and item.get('size') == expected['size'] and
           item.get('digest') == expected['digest'], 'New asset size/digest mismatch')
-    identity = item['id']
+    identity = item.get('id')
+    check(isinstance(identity, int) and identity > 0 and identity not in PROTECTED_ASSET_IDS,
+          'Invalid new asset identity')
     endpoint = f'repos/{repo}/releases/assets/{identity}'
-    if item.get('name') != name or item.get('label') != name:
-        # Only this upload's returned asset ID; never modify pre-existing assets.
-        try:
-            release.gh('api', '--hostname', 'github.com', '--method', 'PATCH', endpoint,
-                       '-f', f'name={name}', '-f', f'label={name}', write=True, timeout=120)
-        except Exception:
-            raise ValidationError('New asset created but exact name/label update failed; asset may remain') from None
-    item = release.api(endpoint)
-    check(item.get('id') == identity and item.get('state') == 'uploaded' and
-          item.get('name') == name and item.get('label') == name and
-          item.get('size') == expected['size'] and item.get('digest') == expected['digest'],
-          'Exact bracket name/label verification failed; newly uploaded asset may remain')
-    return {'id': identity, 'name': name, 'label': name, 'size': item['size'], 'digest': item['digest']}
+    return verify_asset(release.api(endpoint), {**expected, 'id': identity}, name)
 
 
 def expected_names(stem, n):
@@ -475,7 +478,7 @@ def expected_names(stem, n):
 
 
 def verify_asset(item, expected, name):
-    check(item.get('state') == 'uploaded' and item.get('name') == name and
+    check(item.get('state') == 'uploaded' and item.get('name') == asset_name(name) and
           item.get('label') == name and item.get('size') == expected['size'] and
           item.get('digest') == expected['digest'] and
           ('id' not in expected or item.get('id') == expected['id']), 'Published asset verification failed')
@@ -487,20 +490,24 @@ def publish_asset(repo, release_id, path, name, allowed, run, attempt):
     check(name in allowed and str(run).isdecimal() and str(attempt).isdecimal(), 'Unauthorized output name/run')
     expected = release.local_asset(path)
     assets = all_assets(repo, release_id)
-    collisions = [a for a in assets if a['name'].casefold() == name.casefold()]
+    stored = asset_name(name)
+    identities = {stored.casefold(), name.casefold()}
+    collisions = [a for a in assets if a['name'].casefold() in identities or
+                  (a.get('label') or '').casefold() in identities]
     check(len(collisions) <= 1, 'Ambiguous output name collision')
     if not collisions:
         return exact_upload(repo, release_id, path, name)
     old = collisions[0]
-    check(old['id'] not in PROTECTED_ASSET_IDS and old['name'] == name and
-          old.get('state') == 'uploaded' and old.get('label') in (name, '', None),
+    check(old['id'] not in PROTECTED_ASSET_IDS and old['name'] == stored and
+          old.get('state') == 'uploaded' and old.get('label') == name,
           'Protected or ambiguous same-name asset; no overwrite')
     if old.get('digest') == expected['digest'] and old.get('size') == expected['size'] and old.get('label') == name:
         return verify_asset(old, expected, name)
     # Keep the former artifact until the new bytes exist remotely. A failed final
     # rename leaves a verified staging asset; it is not automatically deleted.
     staged = f'av1-result-stage-{run}-{attempt}-{old["id"]}{Path(name).suffix}'
-    check(not any(a['name'].casefold() == staged.casefold() for a in assets), 'Staging name collision')
+    check(not any(staged.casefold() in (a['name'].casefold(), (a.get('label') or '').casefold())
+                  for a in assets), 'Staging name collision')
     new = exact_upload(repo, release_id, path, staged)
     old_endpoint = f'repos/{repo}/releases/assets/{old["id"]}'
     new_endpoint = f'repos/{repo}/releases/assets/{new["id"]}'
@@ -512,7 +519,7 @@ def publish_asset(repo, release_id, path, name, allowed, run, attempt):
     release.gh('api', '--hostname', 'github.com', '--method', 'DELETE', old_endpoint, write=True, timeout=120)
     try:
         release.gh('api', '--hostname', 'github.com', '--method', 'PATCH', new_endpoint,
-                   '-f', f'name={name}', '-f', f'label={name}', write=True, timeout=120)
+                   '-f', f'name={stored}', '-f', f'label={name}', write=True, timeout=120)
     except Exception:
         raise ValidationError('Replacement uploaded; final rename failed; staging asset retained') from None
     return verify_asset(release.api(new_endpoint), {**expected, 'id': new['id']}, name)
@@ -623,7 +630,7 @@ def publish(work):
     write_json(work / 'report.json', report)
     publish_asset(repo, info['id'], work / 'report.md', base + '.report.md', allowed, run, attempt)
     publish_asset(repo, info['id'], work / 'report.json', base + '.report.json', allowed, run, attempt)
-    print('publication=pass videos=1 evidence=6 reports=2 exact_names=true', flush=True)
+    print('publication=pass videos=1 evidence=6 reports=2 normalized_names=true exact_labels=true', flush=True)
 
 
 def main():

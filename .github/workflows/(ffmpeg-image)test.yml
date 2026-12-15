@@ -28,6 +28,8 @@
 #   P8/T1/CRF28 is a combined configuration; T5/CRF36 is compared with T1/CRF36.
 #   Retain original evaluation model; 4K VMAF, XPSNR and CAMBI are separate research.
 #   Same-name replacement only for scoped outputs; protect all original/history assets.
+# F4-D1-F3: deterministic dot-separated Asset Name, exact bracketed Label.
+# Verify ID, size, SHA-256 and state; no arbitrary filename normalization.
 name: "(ffmpeg-image)test"
 
 'on':
